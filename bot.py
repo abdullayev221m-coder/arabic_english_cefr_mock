@@ -1,31 +1,45 @@
 import asyncio
+import base64
+import hashlib
 import html
 import io
+import itertools
 import json
 import logging
 import os
 import random
+import secrets
 import sqlite3
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from aiogram import BaseMiddleware, Bot, Dispatcher, F, types
+from aiohttp import web
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.filters import Command, CommandStart
+from aiogram.exceptions import TelegramForbiddenError, TelegramRetryAfter
+from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
+from aiogram.fsm.storage.base import StorageKey
 from aiogram.fsm.storage.memory import MemoryStorage
-from aiogram.types import BufferedInputFile, InlineKeyboardButton, InlineKeyboardMarkup
+from aiogram.types import (
+    BotCommand,
+    BufferedInputFile,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    KeyboardButton,
+    ReplyKeyboardMarkup,
+)
 from google import genai
 from google.genai import types as gtypes
 from gtts import gTTS
 
+# ======================= Sozlamalar =======================
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 gemini = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
-# Bir nechta model vergul bilan yozilishi mumkin: biri xato bersa yoki limiti tugasa, keyingisi sinaladi.
-# Birinchisi eng tez (flash-lite), keyingilari zaxira.
+# Bir nechta model vergul bilan: biri xato bersa yoki limiti tugasa, keyingisi sinaladi.
 GEMINI_MODELS = [
     m.strip()
     for m in os.environ.get(
@@ -33,80 +47,197 @@ GEMINI_MODELS = [
     ).split(",")
     if m.strip()
 ]
-# Thinking darajasi: minimal (eng tez) | low | medium | high
-THINKING = os.environ.get("GEMINI_THINKING", "minimal")
-# Bir vaqtda ketadigan Gemini so'rovlari soni (daqiqalik limitga urilmaslik uchun navbat).
+# Rasm yaratish modellari (Part 1.2 uchun). Birinchisi eng tez/arzon.
+PIC_MODELS = [
+    m.strip()
+    for m in os.environ.get(
+        "GEMINI_IMAGE_MODEL", "gemini-3.1-flash-lite-image,gemini-3.1-flash-image"
+    ).split(",")
+    if m.strip()
+]
+THINKING = os.environ.get("GEMINI_THINKING", "minimal")  # minimal | low | medium | high
 GEMINI_SEM = asyncio.Semaphore(int(os.environ.get("GEMINI_CONCURRENCY", "4")))
-# Limit/band xatosida necha marta (kutib) qayta urinish.
 RETRY_ROUNDS = 3
+ADMIN_IDS = {int(x) for x in os.environ.get("ADMIN_ID", "").split(",") if x.strip()}
+DAILY_LIMIT = int(os.environ.get("DAILY_LIMIT", "15"))  # kuniga AI tahlillar soni (admin uchun cheksiz)
+REMIND_HOUR = int(os.environ.get("REMIND_HOUR", "19"))  # kunlik eslatma soati (mahalliy vaqt)
+TZ_HOURS = int(os.environ.get("TZ_OFFSET", "5"))  # O'zbekiston: UTC+5
+TZ = timezone(timedelta(hours=TZ_HOURS))
+MIN_ATTEMPTS = int(os.environ.get("MIN_ATTEMPTS", "3"))  # haftalik reytingga kirish uchun
+MIN_WORDS = 15  # Writing: shundan qisqa matn tahlil qilinmaydi
 log = logging.getLogger("bot")
+BOT_USERNAME = os.environ.get("BOT_USERNAME", "").lstrip("@")
+_pub = os.environ.get("RAILWAY_PUBLIC_DOMAIN", "")
+SITE_URL = os.environ.get("SITE_URL", "").rstrip("/") or (f"https://{_pub}" if _pub else "")
+WEB_LOGIN_TTL = 900  # saytga kirish havolasi 15 daqiqa amal qiladi
+WEB_PENDING: dict[str, dict] = {}
 
 CONTENT = json.loads((Path(__file__).parent / "content.json").read_text(encoding="utf-8"))
+PICTURES: list[dict] = []
+
+
+def _add_pictures(items) -> None:
+    if not isinstance(items, list):
+        return
+    have = {p.get("id") for p in PICTURES}
+    for it in items:
+        if isinstance(it, dict) and it.get("id") and it.get("prompt") and it["id"] not in have:
+            PICTURES.append(it)
+            have.add(it["id"])
+
+
+def _clean_content() -> None:
+    """Noto'g'ri tuzilgan bo'limlarni o'tkazib yuboradi (bot qulab tushmasin) va logga yozadi."""
+    for lang in list(CONTENT.keys()):
+        sec = CONTENT[lang]
+        if not isinstance(sec, dict):
+            log.warning("content: %r til bo'limi emas, o'tkazib yuborildi", lang)
+            CONTENT.pop(lang)
+            continue
+        for kind in ("speaking", "writing"):
+            d = sec.get(kind)
+            if d is None:
+                continue
+            if not isinstance(d, dict):
+                log.warning("content: %s/%s lug'at emas, olib tashlandi", lang, kind)
+                sec.pop(kind)
+                continue
+            for part in list(d.keys()):
+                if not isinstance(d[part], list):
+                    log.warning("content: %s/%s/%s ro'yxat emas, olib tashlandi", lang, kind, part)
+                    d.pop(part)
+        for kind in ("reading", "listening"):
+            lst = sec.get(kind)
+            if lst is None:
+                continue
+            good = []
+            if isinstance(lst, list):
+                good = [it for it in lst if isinstance(it, dict) and it.get("title") and it.get("questions")]
+            if not isinstance(lst, list) or len(good) != len(lst):
+                log.warning("content: %s/%s ichidagi noto'g'ri elementlar o'tkazib yuborildi", lang, kind)
+            sec[kind] = good
 
 
 def _merge_extra() -> None:
-    """content_extra.json dagi qo'shimcha savollarni CONTENT ga qo'shadi (eskilari o'zgarmaydi)."""
+    """content_extra.json dagi qo'shimcha savollar, writing va rasmlarni qo'shadi."""
     p = Path(__file__).parent / "content_extra.json"
     if not p.exists():
         return
-    extra = json.loads(p.read_text(encoding="utf-8"))
+    try:
+        extra = json.loads(p.read_text(encoding="utf-8"))
+    except Exception as e:  # noqa: BLE001
+        log.warning("content_extra.json o'qilmadi (JSON buzilgan bo'lishi mumkin): %s", e)
+        return
+    if not isinstance(extra, dict):
+        return
+    _add_pictures(extra.pop("pictures", []))
     for lang, sections in extra.items():
+        if not isinstance(sections, dict):
+            continue
         base = CONTENT.setdefault(lang, {})
         for kind, val in sections.items():
-            if kind == "speaking":
-                sp = base.setdefault("speaking", {})
+            if kind in ("speaking", "writing") and isinstance(val, dict):
+                sp = base.setdefault(kind, {})
                 for part, qs in val.items():
-                    cur = sp.setdefault(part, [])
-                    cur += [q for q in qs if q not in cur]
-            else:  # reading / listening
+                    if isinstance(qs, list):
+                        cur = sp.setdefault(part, [])
+                        cur += [q for q in qs if q not in cur]
+            elif kind in ("reading", "listening") and isinstance(val, list):
                 lst = base.setdefault(kind, [])
-                titles = {it.get("title") for it in lst}
-                lst += [it for it in val if it.get("title") not in titles]
+                titles = {it.get("title") for it in lst if isinstance(it, dict)}
+                lst += [it for it in val if isinstance(it, dict) and it.get("title") not in titles]
 
 
+_add_pictures(CONTENT.pop("pictures", []))  # hammasi content.json ga joylangan bo'lsa ham ishlaydi
+_clean_content()
 _merge_extra()
+_clean_content()
 
 LANGS = {
     "en": {"label": "\U0001f1ec\U0001f1e7 English", "exam": "English", "tts": "en"},
     "ar": {"label": "\U0001f1f8\U0001f1e6 \u0627\u0644\u0639\u0631\u0628\u064a\u0629", "exam": "Arabic", "tts": "ar"},
 }
-PART_NAMES = {"p1": "Part 1", "p2": "Part 2", "p3": "Part 3"}
-PART_TIME = {"p1": 30, "p2": 120, "p3": 120}
+PART_NAMES = {"p1": "Part 1.1", "p12": "Part 1.2 (picture description)", "p2": "Part 2", "p3": "Part 3"}
+PART_TIME = {"p1": 30, "p12": 60, "p2": 120, "p3": 120}
 LET = "ABCDEF"
+# Writing turlari: (nomi, tavsiya etilgan so'z, tavsiya etilgan daqiqa)
+WR_INFO = {
+    "w1": ("\u2709\ufe0f Norasmiy xat (email)", 50, 8),
+    "w2": ("\U0001f4e8 Rasmiy xat", 120, 15),
+    "w3": ("\U0001f4dd Esse", 200, 20),
+}
+WR_TYPE_EN = {"w1": "informal email/letter", "w2": "formal letter", "w3": "discussion essay"}
 
-SYSTEM_PROMPT = """You are a certified {language} speaking examiner using the CEFR scale (A2-C1 range).
-Score on a 0-75 scale. You receive an AUDIO recording of a candidate answering a speaking question in {language}.
+SYSTEM_PROMPT = """You are a certified {language} speaking examiner for the national CEFR multi-level exam (A2-C1).
+Score on a 0-75 scale. Score bands: 0-37 = below B1 (A2 or lower), 38-50 = B1, 51-64 = B2, 65-75 = C1.
+You receive an AUDIO recording of a candidate answering a speaking question in {language}.
 First transcribe exactly what the candidate said (verbatim, in {language}), then evaluate strictly and fairly on:
 fluency & coherence, lexical resource, grammatical range & accuracy (for Arabic include word forms, agreement and
 case endings where audible), pronunciation & intonation (you can hear the audio), and task achievement.
+Give every criterion its own score on the same 0-75 scale; the overall score is about their average.
 Answer ONLY with JSON:
 {
  "transcript": "verbatim transcript of the answer",
  "score": <0-75 integer>,
- "level": "<A2|B1|B2|C1>",
- "fluency": <0-9 number>, "vocabulary": <0-9>, "grammar": <0-9>, "pronunciation": <0-9>, "task": <0-9>,
+ "fluency": <0-75 integer>, "vocabulary": <0-75>, "grammar": <0-75>, "pronunciation": <0-75>, "task": <0-75>,
  "strengths": ["...", "..."],
- "mistakes": [{"said": "...", "correct": "...", "why": "..."}],
- "advice": ["...", "..."],
- "improved_answer": "a short model answer at the candidate's target level"
+ "mistakes": [{"type": "vocabulary|grammar|fluency|pronunciation|task", "said": "...", "correct": "...", "why": "..."}]
 }
-Write 'strengths', 'advice' and 'why' in Uzbek (Latin script). Keep 'transcript', 'said', 'correct' and
-'improved_answer' in {language}. Be concise. If the audio is silent, unclear or very short, give a low score and say so."""
+List the most important mistakes (up to 6) and quote the candidate's exact words in 'said'; keep 'why' to one short
+sentence. Give up to 3 strengths and quote the good {language} words or phrases the candidate used, in parentheses.
+Write 'strengths' and 'why' in Uzbek (Latin script). Keep 'transcript', 'said' and 'correct' in {language}.
+'type' is one lowercase English word. If the audio is silent, unclear or very short, give a low score and say so."""
+
+WRITING_PROMPT = """You are a certified {language} writing examiner for the national CEFR multi-level exam (A2-C1).
+Score on a 0-75 scale. Score bands: 0-37 = below B1 (A2 or lower), 38-50 = B1, 51-64 = B2, 65-75 = C1.
+You receive a candidate's written answer to a writing task in {language}.
+Task type: {task_type}. Target length: about {words} words.
+Evaluate strictly and fairly on: task achievement (all points covered, suitable register and format for the text
+type, length), coherence & cohesion, lexical resource, grammatical range & accuracy (for Arabic include spelling,
+agreement, case endings, hamza and punctuation).
+Give every criterion its own score on the same 0-75 scale; the overall score is about their average.
+Answer ONLY with JSON:
+{
+ "score": <0-75 integer>,
+ "task": <0-75 integer>, "coherence": <0-75>, "vocabulary": <0-75>, "grammar": <0-75>,
+ "strengths": ["...", "..."],
+ "mistakes": [{"type": "vocabulary|grammar|coherence|task|spelling", "said": "...", "correct": "...", "why": "..."}]
+}
+List the most important mistakes (up to 6) and quote the candidate's exact words in 'said'; keep 'why' to one short
+sentence. Give up to 3 strengths and quote the good {language} words or phrases the candidate used, in parentheses.
+Write 'strengths' and 'why' in Uzbek (Latin script). Keep 'said' and 'correct' in {language}.
+'type' is one lowercase English word. If the text is off-topic, too short or empty, give a low score and say so."""
+
+# Ikkinchi qism (alohida, qisqa so'rov): to'g'rilangan variant, maslahat va namunaviy javob
+EXTRAS_PROMPT = """You are a certified {language} {skill} examiner for the national CEFR multi-level exam (A2-C1).
+You receive {what}, the candidate's {answer_kind} and, when available, the mistakes already found.
+Answer ONLY with JSON:
+{
+ "corrected_text": "...",
+ "advice": ["...", "...", "..."],
+ "{model_key}": "..."
+}
+'corrected_text': the candidate's whole {answer_kind} rewritten in {language} with every mistake corrected, keeping
+their own ideas and a similar length.
+'advice': exactly 3 short, practical tips in Uzbek (Latin script).
+'{model_key}': a model {answer_kind} at B2 level for the task, in {language}."""
 
 
 class Exam(StatesGroup):
     waiting_voice = State()
+    waiting_text = State()
     quiz = State()
 
 
+STORAGE = MemoryStorage()
 bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
-dp = Dispatcher(storage=MemoryStorage())
+dp = Dispatcher(storage=STORAGE)
 
 USER_LANG: dict[int, str] = {}
 AUDIO_CACHE: dict[tuple[str, int], str] = {}
 
-# ---------------- Ma'lumotlar bazasi (SQLite): til, natijalar, haftalik reyting ----------------
-# Railway'da Volume ulangan bo'lsa, baza avtomatik shu yerda saqlanadi (qayta deploydan keyin ham o'chmaydi).
+# ======================= Ma'lumotlar bazasi (SQLite) =======================
+# Railway'da Volume ulangan bo'lsa, baza va rasmlar avtomatik shu yerda saqlanadi.
 _vol = os.environ.get("RAILWAY_VOLUME_MOUNT_PATH")
 DB_PATH = os.environ.get("DB_PATH") or (
     os.path.join(_vol, "bot.db") if _vol else str(Path(__file__).parent / "bot.db")
@@ -114,34 +245,57 @@ DB_PATH = os.environ.get("DB_PATH") or (
 if not _vol and not os.environ.get("DB_PATH"):
     log.warning("Volume ulanmagan: bot.db qayta deploydan keyin o'chib ketadi!")
 Path(DB_PATH).parent.mkdir(parents=True, exist_ok=True)
+PIC_DIR = Path(DB_PATH).parent / "pics"
 db = sqlite3.connect(DB_PATH, check_same_thread=False)
 db.row_factory = sqlite3.Row
 db.executescript("""
 PRAGMA journal_mode=WAL;
 CREATE TABLE IF NOT EXISTS users(
-    chat_id INTEGER PRIMARY KEY, name TEXT, lang TEXT, anon INTEGER DEFAULT 0, joined INTEGER
+    chat_id INTEGER PRIMARY KEY, name TEXT, lang TEXT, anon INTEGER DEFAULT 0, joined INTEGER,
+    remind INTEGER DEFAULT 1, last_remind TEXT
 );
 CREATE TABLE IF NOT EXISTS results(
     id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER, kind TEXT, part TEXT, lang TEXT,
     pct REAL, raw TEXT, ts INTEGER
 );
+CREATE TABLE IF NOT EXISTS usage(
+    chat_id INTEGER, day TEXT, n INTEGER DEFAULT 0, PRIMARY KEY(chat_id, day)
+);
+CREATE TABLE IF NOT EXISTS pictures(pid TEXT PRIMARY KEY, file_id TEXT);
+CREATE TABLE IF NOT EXISTS web_sessions(token TEXT PRIMARY KEY, chat_id INTEGER, created INTEGER);
 CREATE INDEX IF NOT EXISTS idx_results_ts ON results(ts);
 CREATE INDEX IF NOT EXISTS idx_results_user ON results(chat_id, ts);
 """)
+# Eski bazani yangilash (oldingi versiyada bu ustunlar yo'q edi)
+_cols = {r["name"] for r in db.execute("PRAGMA table_info(users)")}
+if "remind" not in _cols:
+    db.execute("ALTER TABLE users ADD COLUMN remind INTEGER DEFAULT 1")
+if "last_remind" not in _cols:
+    db.execute("ALTER TABLE users ADD COLUMN last_remind TEXT")
 db.commit()
 
-TZ = timezone(timedelta(hours=int(os.environ.get("TZ_OFFSET", "5"))))  # O'zbekiston: UTC+5
-MIN_ATTEMPTS = int(os.environ.get("MIN_ATTEMPTS", "3"))  # reytingga kirish uchun haftada kamida shuncha mashq
 _NAMES: dict[int, str] = {}
-
 for _r in db.execute("SELECT chat_id, lang FROM users WHERE lang IS NOT NULL AND lang != ''"):
     USER_LANG[_r["chat_id"]] = _r["lang"]
 
 
+def now_local() -> datetime:
+    return datetime.now(TZ)
+
+
+def today_str() -> str:
+    return now_local().strftime("%Y-%m-%d")
+
+
+def day_start_ts() -> int:
+    n = now_local()
+    return int(n.replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
+
+
 def week_start_ts() -> int:
     """Joriy haftaning boshi: dushanba 00:00 (TZ bo'yicha)."""
-    now = datetime.now(TZ)
-    start = (now - timedelta(days=now.weekday())).replace(hour=0, minute=0, second=0, microsecond=0)
+    n = now_local()
+    start = (n - timedelta(days=n.weekday())).replace(hour=0, minute=0, second=0, microsecond=0)
     return int(start.timestamp())
 
 
@@ -179,6 +333,14 @@ def db_toggle_anon(uid: int) -> bool:
     return bool(new)
 
 
+def db_toggle_remind(uid: int) -> bool:
+    row = db.execute("SELECT remind FROM users WHERE chat_id=?", (uid,)).fetchone()
+    new = 0 if (row is None or row["remind"] is None or row["remind"]) else 1
+    db.execute("UPDATE users SET remind=? WHERE chat_id=?", (new, uid))
+    db.commit()
+    return bool(new)
+
+
 def db_stats(uid: int):
     now = int(time.time())
     d7, d14 = now - 7 * 86400, now - 14 * 86400
@@ -204,16 +366,83 @@ def db_stats(uid: int):
 def db_week_ranking():
     return db.execute(
         "SELECT r.chat_id AS uid, u.name AS name, u.anon AS anon, COUNT(*) AS n, AVG(r.pct) AS avg_pct "
-        "FROM results r JOIN users u ON u.chat_id = r.chat_id WHERE r.ts >= ? "
+        "FROM results r JOIN users u ON u.chat_id = r.chat_id "
+        "WHERE r.ts >= ? AND r.kind != 'mock' "
         "GROUP BY r.chat_id HAVING COUNT(*) >= ? ORDER BY avg_pct DESC, n DESC",
         (week_start_ts(), MIN_ATTEMPTS),
     ).fetchall()
 
 
 def db_week_count(uid: int) -> int:
- return db.execute(
-        "SELECT COUNT(*) AS n FROM results WHERE chat_id=? AND ts>=?", (uid, week_start_ts())
+    return db.execute(
+        "SELECT COUNT(*) AS n FROM results WHERE chat_id=? AND ts>=? AND kind != 'mock'",
+        (uid, week_start_ts()),
     ).fetchone()["n"]
+
+
+def db_streak(uid: int):
+    """(ketma-ket kunlar soni, bugun mashq qilganmi). Kun mahalliy vaqt bo'yicha."""
+    rows = db.execute(
+        "SELECT DISTINCT date(ts, 'unixepoch', ?) AS d FROM results WHERE chat_id=? "
+        "ORDER BY d DESC LIMIT 400",
+        (f"{TZ_HOURS:+d} hours", uid),
+    ).fetchall()
+    days = [datetime.strptime(r["d"], "%Y-%m-%d").date() for r in rows]
+    today = now_local().date()
+    done_today = bool(days) and days[0] == today
+    cur = today if done_today else today - timedelta(days=1)
+    streak = 0
+    for d in days:
+        if d == cur:
+            streak += 1
+            cur -= timedelta(days=1)
+        elif d < cur:
+            break
+    return streak, done_today
+
+
+# ----- Kunlik limit (faqat AI tahlil: speaking va writing) -----
+def usage_used(uid: int) -> int:
+    row = db.execute("SELECT n FROM usage WHERE chat_id=? AND day=?", (uid, today_str())).fetchone()
+    return row["n"] if row else 0
+
+
+def usage_add(uid: int):
+    db.execute(
+        "INSERT INTO usage(chat_id, day, n) VALUES(?,?,1) "
+        "ON CONFLICT(chat_id, day) DO UPDATE SET n = n + 1",
+        (uid, today_str()),
+    )
+    db.commit()
+
+
+def usage_left(uid: int):
+    """Bugun qolgan tahlillar soni; None = cheksiz (admin)."""
+    if uid in ADMIN_IDS:
+        return None
+    return max(0, DAILY_LIMIT - usage_used(uid))
+
+
+def limit_text() -> str:
+    return (
+        f"\u26d4 Bugungi AI tahlil limiti tugadi ({DAILY_LIMIT} ta). Ertaga qayta urinib ko'ring.\n"
+        "Reading va Listening mashqlari cheksiz."
+    )
+
+
+# ----- Rasm keshi -----
+def pic_file_id(pid: str):
+    row = db.execute("SELECT file_id FROM pictures WHERE pid=?", (pid,)).fetchone()
+    return row["file_id"] if row else None
+
+
+def pic_set_file_id(pid: str, fid: str):
+    db.execute(
+        "INSERT INTO pictures(pid, file_id) VALUES(?,?) "
+        "ON CONFLICT(pid) DO UPDATE SET file_id=excluded.file_id",
+        (pid, fid),
+    )
+    db.commit()
 
 
 class TouchUser(BaseMiddleware):
@@ -233,12 +462,108 @@ dp.message.outer_middleware(TouchUser())
 dp.callback_query.outer_middleware(TouchUser())
 
 
+# ======================= Yordamchi funksiyalar =======================
 def lang_of(chat_id: int) -> str:
     return USER_LANG.get(chat_id, "en")
 
 
 def esc(s) -> str:
     return html.escape(str(s))
+
+
+def num(x, default: float = 0.0) -> float:
+    try:
+        return float(x)
+    except (TypeError, ValueError):
+        return default
+
+
+def dicts(lst) -> list:
+    """Model ba'zan ro'yxatda dict o'rniga matn qaytarishi mumkin: xavfsiz holatga keltiramiz."""
+    out = []
+    for m in lst if isinstance(lst, list) else []:
+        out.append(m if isinstance(m, dict) else {"said": str(m)})
+    return out
+
+
+def level_label(score) -> str:
+    """Milliy CEFR imtihoni bo'yicha: 0-37 B1 dan quyi, 38-50 B1, 51-64 B2, 65-75 C1."""
+    sc = num(score)
+    if sc >= 65:
+        return "C1"
+    if sc >= 51:
+        return "B2"
+    if sc >= 38:
+        return "B1"
+    return "A2 yoki past (B1 dan quyi)"
+
+
+def postprocess_eval(ev: dict) -> dict:
+    """Model javobini bir xil ko'rinishga keltiradi: ball va mezonlar 0-75, daraja yorlig'i."""
+    for k in ("score", "fluency", "vocabulary", "grammar", "pronunciation", "task", "coherence"):
+        if k in ev:
+            ev[k] = int(max(0, min(75, round(num(ev[k])))))
+    ev["level_label"] = level_label(ev.get("score", 0))
+    return ev
+
+
+def fmt_bullets(items) -> str:
+    items = items if isinstance(items, list) else []
+    return "\n".join(f"\u2022 {esc(x)}" for x in items) or "\u2014"
+
+
+def fmt_mistakes(ms, limit: int = 8) -> str:
+    out = []
+    for i, m in enumerate(dicts(ms)[:limit], 1):
+        tag = f" [{esc(m['type'])}]" if m.get("type") else ""
+        lines = [f"{i}.{tag}", f"\u274c {esc(m.get('said', ''))}"]
+        if m.get("correct"):
+            lines.append(f"\u2705 {esc(m['correct'])}")
+        if m.get("why"):
+            lines.append(f"\U0001f4a1 {esc(m['why'])}")
+        out.append("\n".join(lines))
+    return "\n\n".join(out) or "\u2014"
+
+
+def fmt_criteria(ev: dict, rows: list) -> str:
+    return "\n".join(f"\u2022 {label}: {esc(ev.get(key, '?'))}/75" for key, label in rows)
+
+
+SPEAK_CRITERIA = [
+    ("fluency", "Fluency (ravonlik)"), ("vocabulary", "Vocabulary (lug'at)"),
+    ("grammar", "Grammar (grammatika)"), ("pronunciation", "Pronunciation (talaffuz)"), ("task", "Task (vazifa)"),
+]
+WRITE_CRITERIA = [
+    ("task", "Task (vazifa)"), ("coherence", "Coherence (izchillik)"),
+    ("vocabulary", "Vocabulary (lug'at)"), ("grammar", "Grammar (grammatika)"),
+]
+
+
+def fmt_secs(s: int) -> str:
+    return f"{s // 60} daqiqa" if s % 60 == 0 else f"{s} soniya"
+
+
+def level_from_pct(pct) -> str:
+    if pct >= 85:
+        return "C1"
+    if pct >= 70:
+        return "B2"
+    if pct >= 50:
+        return "B1"
+    if pct >= 30:
+        return "A2"
+    return "A1"
+
+
+def footer(uid: int) -> str:
+    streak, _ = db_streak(uid)
+    left = usage_left(uid)
+    parts = []
+    if streak:
+        parts.append(f"\U0001f525 Streak: {streak} kun")
+    if left is not None:
+        parts.append(f"\U0001f9ee Bugun qolgan tahlil: {left}/{DAILY_LIMIT}")
+    return " \u00b7 ".join(parts)
 
 
 async def send_long(chat_id: int, text: str, **kw):
@@ -252,7 +577,18 @@ async def send_long(chat_id: int, text: str, **kw):
         await bot.send_message(chat_id, chunk, **kw)
 
 
-# ---------------- Klaviaturalar ----------------
+def make_ctx(chat_id: int) -> FSMContext:
+    """Fon vazifalari (taymer) uchun foydalanuvchining FSM holatiga ulanish (shaxsiy chat)."""
+    return FSMContext(storage=STORAGE, key=StorageKey(bot_id=bot.id, chat_id=chat_id, user_id=chat_id))
+
+
+async def reset(state: FSMContext, chat_id: int):
+    """Yangi mashq boshlashdan oldin: mock imtihonni to'xtatib, holatni tozalaydi."""
+    abort_mock(chat_id)
+    await state.clear()
+
+
+# ======================= Klaviaturalar =======================
 def lang_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[[
         InlineKeyboardButton(text=LANGS["en"]["label"], callback_data="lang:en"),
@@ -260,19 +596,52 @@ def lang_kb() -> InlineKeyboardMarkup:
     ]])
 
 
-def menu_kb() -> InlineKeyboardMarkup:
-    b = InlineKeyboardButton
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [b(text="\U0001f3a4 Speaking Part 1", callback_data="part:p1"),
-         b(text="\U0001f3a4 Part 2", callback_data="part:p2")],
-        [b(text="\U0001f3a4 Part 3", callback_data="part:p3"),
-         b(text="\U0001f4dd To'liq speaking mock", callback_data="mock")],
-        [b(text="\U0001f4d6 Reading", callback_data="list:reading"),
-         b(text="\U0001f3a7 Listening", callback_data="list:listening")],
-        [b(text="\U0001f4c8 Statistikam", callback_data="stats"),
-         b(text="\U0001f3c6 Haftalik reyting", callback_data="top")],
-        [b(text="\U0001f310 Tilni o'zgartirish", callback_data="chlang")],
-    ])
+# Pastdagi doimiy menyu (reply klaviatura) tugmalari
+BTN_SPEAK = "\U0001f3a4 Speaking"
+BTN_WRITE = "\u270d\ufe0f Writing"
+BTN_READ = "\U0001f4d6 Reading"
+BTN_LISTEN = "\U0001f3a7 Listening"
+BTN_FULL = "\U0001f3c1 To'liq mock imtihon"
+BTN_STATS = "\U0001f4c8 Statistikam"
+BTN_TOP = "\U0001f3c6 Haftalik reyting"
+BTN_REMIND = "\U0001f514 Eslatma"
+BTN_LANG = "\U0001f310 Til"
+BTN_BACK = "\u2b05\ufe0f Asosiy menyu"
+BTN_SPMOCK = "\U0001f4dd Speaking mock"
+SP_BUTTONS = {"\U0001f3a4 Speaking 1.1": "p1", "\U0001f5bc Speaking 1.2 (rasm)": "p12", "\U0001f3a4 Part 2": "p2", "\U0001f3a4 Part 3": "p3"}
+WR_BUTTONS = {v[0]: k for k, v in WR_INFO.items()}
+MENU_TEXTS = {
+    BTN_SPEAK, BTN_WRITE, BTN_READ, BTN_LISTEN, BTN_FULL, BTN_STATS, BTN_TOP,
+    BTN_REMIND, BTN_LANG, BTN_BACK, BTN_SPMOCK, *SP_BUTTONS, *WR_BUTTONS,
+}
+
+
+def _reply_kb(rows: list, placeholder: str) -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        keyboard=[[KeyboardButton(text=t) for t in row] for row in rows],
+        resize_keyboard=True,
+        is_persistent=True,
+        input_field_placeholder=placeholder,
+    )
+
+
+def menu_kb() -> ReplyKeyboardMarkup:
+    """Asosiy menyu: ekranning pastida doimiy turadi."""
+    return _reply_kb([
+        [BTN_SPEAK, BTN_WRITE],
+        [BTN_READ, BTN_LISTEN],
+        [BTN_FULL],
+        [BTN_STATS, BTN_TOP],
+        [BTN_REMIND, BTN_LANG],
+    ], "Bo'limni tanlang")
+
+
+def speaking_kb() -> ReplyKeyboardMarkup:
+    return _reply_kb([[t] for t in SP_BUTTONS] + [[BTN_SPMOCK], [BTN_BACK]], "Speaking bo'limi")
+
+
+def writing_kb() -> ReplyKeyboardMarkup:
+    return _reply_kb([[t] for t in WR_BUTTONS] + [[BTN_BACK]], "Writing turini tanlang")
 
 
 def items_kb(lang: str, kind: str) -> InlineKeyboardMarkup:
@@ -282,38 +651,259 @@ def items_kb(lang: str, kind: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-# ---------------- Boshlash va menyu ----------------
+# ======================= Gemini =======================
+def is_quota_error(e: Exception) -> bool:
+    s = str(e)
+    return any(t in s for t in ("429", "RESOURCE_EXHAUSTED", "503", "UNAVAILABLE"))
+
+
+def _parse_json(text: str) -> dict:
+    text = (text or "").strip()
+    text = text[text.find("{"): text.rfind("}") + 1]
+    return json.loads(text)
+
+
+async def _gemini_json(system: str, contents: list) -> dict:
+    """So'rovni modellar bo'yicha ketma-ket sinaydi, limitda kutib qayta urinadi."""
+    base = dict(system_instruction=system, response_mime_type="application/json")
+    configs = []
+    try:  # eski SDK'da thinking_level bo'lmasa, shu variant o'tkazib yuboriladi
+        configs.append(gtypes.GenerateContentConfig(
+            **base, thinking_config=gtypes.ThinkingConfig(thinking_level=THINKING.upper())
+        ))
+    except Exception as e:  # noqa: BLE001
+        log.warning("thinking_level ishlamadi (google-genai ni yangilang): %s", e)
+    configs.append(gtypes.GenerateContentConfig(**base))  # thinking'siz zaxira variant
+
+    errors: list[str] = []
+    async with GEMINI_SEM:
+        for attempt in range(RETRY_ROUNDS):
+            quota_hit = False
+            for model in GEMINI_MODELS:
+                for cfg in configs:
+                    try:
+                        resp = await gemini.aio.models.generate_content(
+                            model=model, contents=contents, config=cfg
+                        )
+                        return _parse_json(resp.text)
+                    except Exception as e:  # noqa: BLE001
+                        log.warning("Gemini xatosi (%s): %s", model, e)
+                        msg = f"{model}: {str(e)[:250]}"
+                        if msg not in errors:
+                            errors.append(msg)
+                        if is_quota_error(e):
+                            quota_hit = True
+                            break
+            if not quota_hit:
+                break
+            await asyncio.sleep(3 * (attempt + 1))
+    raise RuntimeError("\n".join(errors) or "Gemini javob bermadi")
+
+
+async def evaluate_audio(lang: str, part: str, question: str, audio: bytes, mime: str) -> dict:
+    """Ovozni Gemini'ga yuboradi: transkript + baho bitta so'rovda."""
+    system = SYSTEM_PROMPT.replace("{language}", LANGS[lang]["exam"])
+    contents = [
+        f"Part: {PART_NAMES.get(part, part)}\nQuestion: {question}\n\nEvaluate the candidate's audio answer.",
+        gtypes.Part.from_bytes(data=audio, mime_type=mime),
+    ]
+    return postprocess_eval(await _gemini_json(system, contents))
+
+
+async def evaluate_text(lang: str, wtype: str, task: str, text: str) -> dict:
+    system = (
+        WRITING_PROMPT.replace("{language}", LANGS[lang]["exam"])
+        .replace("{task_type}", WR_TYPE_EN.get(wtype, "text"))
+        .replace("{words}", str(WR_INFO.get(wtype, ("", 100, 0))[1]))
+    )
+    contents = [f"Writing task:\n{task}\n\nCandidate's answer:\n{text}\n\nEvaluate the answer."]
+    return postprocess_eval(await _gemini_json(system, contents))
+
+
+async def evaluate_extras(lang: str, kind: str, task: str, text: str, mistakes=None) -> dict:
+    """Ikkinchi qism: to'g'rilangan variant, maslahat, namunaviy javob (faqat matn, shuning uchun tez)."""
+    speaking = kind == "speaking"
+    system = (
+        EXTRAS_PROMPT.replace("{language}", LANGS[lang]["exam"])
+        .replace("{skill}", "speaking" if speaking else "writing")
+        .replace("{what}", "the speaking question" if speaking else "the writing task")
+        .replace("{answer_kind}", "spoken answer" if speaking else "text")
+        .replace("{model_key}", "improved_answer" if speaking else "improved_text")
+    )
+    parts = [
+        f"{'Question' if speaking else 'Task'}:\n{task}",
+        f"Candidate's {'transcript' if speaking else 'text'}:\n{text}",
+    ]
+    ms = dicts(mistakes)
+    if ms:
+        parts.append("Mistakes already found:\n" + json.dumps(ms, ensure_ascii=False)[:2500])
+    return await _gemini_json(system, ["\n\n".join(parts)])
+
+
+def format_extras(ex: dict, model_key: str) -> str:
+    parts = []
+    if ex.get("corrected_text"):
+        parts.append(f"\u270f\ufe0f <b>To'g'rilangan variant</b>\n{esc(ex['corrected_text'])}")
+    parts.append(f"\U0001f4c8 <b>Maslahat</b>\n{fmt_bullets(ex.get('advice'))}")
+    if ex.get(model_key):
+        parts.append(f"\U0001f5e3 <b>Namunaviy javob</b>\n{esc(ex[model_key])}")
+    return "\n\n".join(parts)
+
+
+async def send_extras(chat_id: int, awaitable, model_key: str):
+    """Ikkinchi qismni kutib, alohida xabar qilib yuboradi (xato bo'lsa, asosiy natijaga zarar yetmaydi)."""
+    try:
+        ex = await awaitable
+        await send_long(chat_id, format_extras(ex, model_key))
+    except Exception as e:  # noqa: BLE001
+        log.warning("Qo'shimcha qism tayyor bo'lmadi: %s", e)
+        await bot.send_message(chat_id, "\u26a0\ufe0f To'g'rilangan variant va maslahat hozir tayyor bo'lmadi.")
+
+
+def eval_error_text(e: Exception) -> str:
+    if is_quota_error(e):
+        return "\u23f3 Hozir server band (limit). 1 daqiqadan keyin qayta yuborib ko'ring."
+    return f"\u274c Xatolik: {esc(e)}\nBiroz kutib, qayta yuborib ko'ring."
+
+
+# ======================= Rasmlar (Part 1.2) =======================
+PIC_LOCKS: dict[str, asyncio.Lock] = {}
+
+
+async def gen_picture_bytes(pic: dict):
+    """-> (bytes | None, xato matni). Gemini rasm modeli orqali yaratadi."""
+    prompt = (
+        "Create a realistic, natural-looking photograph with no text, captions, logos or watermarks. "
+        + pic["prompt"]
+    )
+    errors: list[str] = []
+    async with GEMINI_SEM:
+        for model in PIC_MODELS:
+            try:
+                resp = await gemini.aio.models.generate_content(
+                    model=model,
+                    contents=[prompt],
+                    config=gtypes.GenerateContentConfig(response_modalities=["TEXT", "IMAGE"]),
+                )
+                for cand in resp.candidates or []:
+                    content = getattr(cand, "content", None)
+                    for part in (getattr(content, "parts", None) or []):
+                        data = getattr(getattr(part, "inline_data", None), "data", None)
+                        if data:
+                            return (base64.b64decode(data) if isinstance(data, str) else data), ""
+                errors.append(f"{model}: rasm qaytmadi")
+            except Exception as e:  # noqa: BLE001
+                log.warning("Rasm yaratilmadi (%s): %s", model, e)
+                errors.append(f"{model}: {str(e)[:200]}")
+    return None, " | ".join(errors)
+
+
+async def ensure_picture_file(pic: dict):
+    """-> (fayl yo'li | None, xato). Rasm diskda bo'lmasa, yaratib saqlaydi."""
+    path = PIC_DIR / f"{pic['id']}.png"
+    if path.exists():
+        return path, ""
+    lock = PIC_LOCKS.setdefault(pic["id"], asyncio.Lock())
+    async with lock:
+        if path.exists():
+            return path, ""
+        data, err = await gen_picture_bytes(pic)
+        if not data:
+            return None, err
+        PIC_DIR.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        return path, ""
+
+
+async def send_picture(chat_id: int, pic: dict) -> bool:
+    """Rasmni yuboradi (avval Telegram file_id keshidan). Muvaffaqiyatli bo'lsa True."""
+    try:
+        await bot.send_chat_action(chat_id, "upload_photo")
+    except Exception:  # noqa: BLE001
+        pass
+    fid = pic_file_id(pic["id"])
+    if fid:
+        try:
+            await bot.send_photo(chat_id, fid)
+            return True
+        except Exception as e:  # noqa: BLE001
+            log.warning("file_id ishlamadi, qayta yuboramiz: %s", e)
+    path, err = await ensure_picture_file(pic)
+    if path is None:
+        log.warning("Rasm olinmadi (%s): %s", pic["id"], err)
+        return False
+    try:
+        msg = await bot.send_photo(chat_id, BufferedInputFile(path.read_bytes(), filename=path.name))
+        pic_set_file_id(pic["id"], msg.photo[-1].file_id)
+        return True
+    except Exception as e:  # noqa: BLE001
+        log.warning("Rasm yuborilmadi (%s): %s", pic["id"], e)
+        return False
+
+
+# ======================= Boshlash va menyu =======================
 @dp.message(CommandStart())
-async def start(message: types.Message, state: FSMContext):
-    await state.clear()
+async def start(message: types.Message, state: FSMContext, command: CommandObject):
+    args = (command.args or "").strip()
+    if args.startswith("web_"):  # saytdan \u00abTelegram orqali kirish\u00bb
+        pend = WEB_PENDING.get(args[4:])
+        if pend and pend["uid"] is None and time.time() - pend["t"] < WEB_LOGIN_TTL:
+            pend["uid"] = message.chat.id
+            await message.answer(
+                "\u2705 Saytga kirish tasdiqlandi. Brauzerdagi sahifaga qayting, u o'zi ochiladi.",
+                reply_markup=menu_kb(),
+            )
+        else:
+            await message.answer("\u26a0\ufe0f Kirish havolasi eskirgan. Saytda \u00abTelegram orqali kirish\u00bb ni qaytadan bosing.")
+        return
+    await reset(state, message.chat.id)
+    site = f"\n\n\U0001f310 Veb-sayt: {SITE_URL}" if SITE_URL else ""
     await message.answer(
-        "Salom! Men CEFR mock botiman \U0001f399\U0001f4d6\U0001f3a7\n\n"
-        "Speaking (ovozli javob), Reading va Listening mashqlari bor.\n\nTilni tanlang:",
+        "Salom! Men CEFR mock botiman \U0001f399\U0001f4d6\U0001f3a7\u270d\ufe0f\n\n"
+        "Speaking (ovozli javob, rasm tavsifi), Writing, Reading, Listening va taymerli "
+        "to'liq mock imtihon bor." + site + "\n\nTilni tanlang:",
         reply_markup=lang_kb(),
     )
 
 
+@dp.message(Command("site"))
+async def site_cmd(message: types.Message):
+    await message.answer(f"\U0001f310 Veb-sayt: {SITE_URL}" if SITE_URL else "Veb-sayt manzili hali sozlanmagan.")
+
+
 @dp.message(Command("menu"))
 async def menu_cmd(message: types.Message, state: FSMContext):
-    await state.clear()
+    await reset(state, message.chat.id)
     await message.answer("Bo'limni tanlang:", reply_markup=menu_kb())
 
 
-# ---------------- STATISTIKA va HAFTALIK REYTING ----------------
+@dp.message(Command("cancel"))
+async def cancel_cmd(message: types.Message, state: FSMContext):
+    had = message.chat.id in MOCKS
+    await reset(state, message.chat.id)
+    await message.answer("\u274c Imtihon to'xtatildi." if had else "Bekor qilindi.", reply_markup=menu_kb())
+
+
+# ======================= Statistika, reyting, limit, eslatma =======================
 def format_stats(uid: int) -> str:
     total, by_kind, w1, w0, last = db_stats(uid)
     if not total["n"]:
         return "Hali natijalar yo'q. Biror mashq bajaring, statistikangiz shu yerda chiqadi \U0001f4ca"
-    names = {"speaking": "\U0001f3a4 Speaking", "reading": "\U0001f4d6 Reading", "listening": "\U0001f3a7 Listening"}
+    names = {
+        "speaking": "\U0001f3a4 Speaking", "writing": "\u270d\ufe0f Writing", "reading": "\U0001f4d6 Reading",
+        "listening": "\U0001f3a7 Listening", "mock": "\U0001f3c1 Mock imtihon",
+    }
+    streak, done = db_streak(uid)
     lines = [
         "\U0001f4c8 <b>Sizning statistikangiz</b>",
         "",
         f"Jami mashqlar: <b>{total['n']}</b>",
         f"O'rtacha: <b>{total['a']:.0f}%</b> \u00b7 Eng yaxshi: <b>{total['m']:.0f}%</b>",
+        f"\U0001f525 Streak: <b>{streak} kun</b>" + ("" if done else " (bugun hali mashq qilmadingiz)"),
         "",
     ]
     for r in by_kind:
-        extra = f" (\u2248{r['a'] * 0.75:.0f}/75)" if r["kind"] == "speaking" else ""
+        extra = f" (\u2248{r['a'] * 0.75:.0f}/75)" if r["kind"] in ("speaking", "writing") else ""
         lines.append(f"{names.get(r['kind'], r['kind'])}: {r['a']:.0f}%{extra} \u00b7 {r['n']} ta")
     lines.append("")
     if w1["n"]:
@@ -332,8 +922,8 @@ def format_stats(uid: int) -> str:
 
 def format_top(uid: int) -> str:
     rows = db_week_ranking()
-    start = datetime.fromtimestamp(week_start_ts(), TZ)
-    lines = [f"\U0001f3c6 <b>Haftalik reyting</b>", f"{start:%d.%m} dan boshlab (har dushanba yangilanadi)", ""]
+    start_dt = datetime.fromtimestamp(week_start_ts(), TZ)
+    lines = ["\U0001f3c6 <b>Haftalik reyting</b>", f"{start_dt:%d.%m} dan boshlab (har dushanba yangilanadi)", ""]
     medals = ["\U0001f947", "\U0001f948", "\U0001f949"]
     if not rows:
         lines.append(f"Bu hafta hali hech kim {MIN_ATTEMPTS} ta mashq bajarmagan. Birinchi bo'ling! \U0001f4aa")
@@ -357,7 +947,7 @@ def format_top(uid: int) -> str:
     lines += [
         "",
         f"<i>O'rtacha natija (%) bo'yicha, haftada kamida {MIN_ATTEMPTS} ta mashq. "
-        "Speaking bali /75 dan foizga aylantiriladi. "
+        "Speaking va Writing bali /75 dan foizga aylantiriladi. "
         "Ismingiz Telegramdagi ismingiz bilan ko'rinadi, yashirish: /anon</i>",
     ]
     return "\n".join(lines)
@@ -375,6 +965,19 @@ def anon_text(on: bool) -> str:
             else "\U0001f464 Endi reytingda ismingiz ko'rinadi.")
 
 
+def remind_text(on: bool) -> str:
+    return (f"\U0001f514 Kunlik eslatma yoqildi (har kuni soat {REMIND_HOUR}:00, agar o'sha kuni mashq qilmagan bo'lsangiz)."
+            if on else "\U0001f515 Kunlik eslatma o'chirildi.")
+
+
+def limit_info(uid: int) -> str:
+    left = usage_left(uid)
+    if left is None:
+        return "\U0001f9ee Siz adminsiz: AI tahlil cheksiz."
+    return (f"\U0001f9ee Bugun AI tahlil: <b>{usage_used(uid)}/{DAILY_LIMIT}</b> ishlatilgan, "
+            f"<b>{left}</b> ta qoldi.\nReading va Listening cheksiz. Limit har kuni 00:00 da yangilanadi.")
+
+
 @dp.message(Command("stats"))
 async def stats_cmd(message: types.Message):
     await message.answer(format_stats(message.chat.id))
@@ -388,6 +991,16 @@ async def top_cmd(message: types.Message):
 @dp.message(Command("anon"))
 async def anon_cmd(message: types.Message):
     await message.answer(anon_text(db_toggle_anon(message.chat.id)))
+
+
+@dp.message(Command("reminder"))
+async def reminder_cmd(message: types.Message):
+    await message.answer(remind_text(db_toggle_remind(message.chat.id)))
+
+
+@dp.message(Command("limit"))
+async def limit_cmd(message: types.Message):
+    await message.answer(limit_info(message.chat.id))
 
 
 @dp.callback_query(F.data == "stats")
@@ -407,35 +1020,257 @@ async def anon_cb(cb: types.CallbackQuery):
     await cb.answer(anon_text(db_toggle_anon(cb.message.chat.id)), show_alert=True)
 
 
+@dp.callback_query(F.data == "remind")
+async def remind_cb(cb: types.CallbackQuery):
+    await cb.answer(remind_text(db_toggle_remind(cb.message.chat.id)), show_alert=True)
+
+
+# ======================= Admin: e'lon, statistika, rasmlar =======================
+async def _send_one(uid: int, src, text: str):
+    if src:
+        await bot.copy_message(uid, src.chat.id, src.message_id)
+    else:
+        await bot.send_message(uid, text)
+
+
+@dp.message(Command("broadcast"), F.from_user.id.in_(ADMIN_IDS))
+async def broadcast(message: types.Message, command: CommandObject, state: FSMContext):
+    await reset(state, message.chat.id)
+    src = message.reply_to_message
+    text = (command.args or "").strip()
+    if not src and not text:
+        await message.answer(
+            "Foydalanish:\n/broadcast <i>matn</i>\n"
+            "yoki biror xabarga (rasm, video ham mumkin) reply qilib /broadcast yozing."
+        )
+        return
+    users = [r["chat_id"] for r in db.execute("SELECT chat_id FROM users").fetchall()]
+    note = await message.answer(f"\U0001f4e2 Yuborilmoqda: {len(users)} ta foydalanuvchi...")
+    ok = fail = 0
+    for uid in users:
+        try:
+            try:
+                await _send_one(uid, src, text)
+            except TelegramRetryAfter as e:
+                await asyncio.sleep(e.retry_after)
+                await _send_one(uid, src, text)
+            ok += 1
+        except TelegramForbiddenError:  # foydalanuvchi botni bloklagan
+            db.execute("DELETE FROM users WHERE chat_id=?", (uid,))
+            fail += 1
+        except Exception:  # noqa: BLE001
+            fail += 1
+        await asyncio.sleep(0.05)  # Telegram limiti: ~30 xabar/soniya
+    db.commit()
+    await note.edit_text(f"\u2705 Yuborildi: {ok}\n\u274c Yuborilmadi: {fail}")
+
+
+@dp.message(Command("admin"), F.from_user.id.in_(ADMIN_IDS))
+async def admin_cmd(message: types.Message):
+    ds = day_start_ts()
+    q = lambda sql, *a: db.execute(sql, a).fetchone()[0]  # noqa: E731
+    total = q("SELECT COUNT(*) FROM users")
+    new_today = q("SELECT COUNT(*) FROM users WHERE joined >= ?", ds)
+    active_today = q("SELECT COUNT(DISTINCT chat_id) FROM results WHERE ts >= ?", ds)
+    active_week = q("SELECT COUNT(DISTINCT chat_id) FROM results WHERE ts >= ?", week_start_ts())
+    results_all = q("SELECT COUNT(*) FROM results")
+    ai_today = q("SELECT COALESCE(SUM(n), 0) FROM usage WHERE day = ?", today_str())
+    pics_ready = len(list(PIC_DIR.glob("*.png"))) if PIC_DIR.exists() else 0
+    await message.answer(
+        "\U0001f6e0 <b>Admin statistika</b>\n\n"
+        f"Foydalanuvchilar: <b>{total}</b> (bugun yangi: {new_today})\n"
+        f"Faol bugun: <b>{active_today}</b> \u00b7 shu hafta: <b>{active_week}</b>\n"
+        f"Jami natijalar: <b>{results_all}</b>\n"
+        f"Bugungi AI tahlillar: <b>{ai_today}</b> (limit: {DAILY_LIMIT}/kishi)\n"
+        f"Tayyor rasmlar: <b>{pics_ready}/{len(PICTURES)}</b>\n\n"
+        "Buyruqlar: /broadcast, /genpics, /remindtest"
+    )
+
+
+@dp.message(Command("genpics"), F.from_user.id.in_(ADMIN_IDS))
+async def genpics_cmd(message: types.Message):
+    if not PICTURES:
+        await message.answer("content_extra.json da 'pictures' topilmadi.")
+        return
+    note = await message.answer(f"\U0001f5bc Rasmlar tayyorlanmoqda: 0/{len(PICTURES)}")
+    ok, bad = 0, []
+    for i, pic in enumerate(PICTURES, 1):
+        path, err = await ensure_picture_file(pic)
+        if path is None:
+            bad.append(f"{pic['id']}: {err[:160]}")
+        else:
+            ok += 1
+        try:
+            await note.edit_text(f"\U0001f5bc Rasmlar tayyorlanmoqda: {i}/{len(PICTURES)}")
+        except Exception:  # noqa: BLE001
+            pass
+    text = f"\U0001f5bc Tayyor: <b>{ok}/{len(PICTURES)}</b>"
+    if bad:
+        text += "\n\n\u274c Yaratilmadi:\n" + "\n".join(esc(b) for b in bad[:3])
+        text += "\n\nEhtimol, rasm modeli sizning kalitingizda yoqilmagan (pullik tarif kerak bo'lishi mumkin)."
+    await send_long(message.chat.id, text)
+
+
+@dp.message(Command("remindtest"), F.from_user.id.in_(ADMIN_IDS))
+async def remindtest_cmd(message: types.Message):
+    await message.answer(reminder_text(message.chat.id), reply_markup=reminder_kb())
+
+
+# ======================= Kunlik eslatma =======================
+def reminder_text(uid: int) -> str:
+    streak, _ = db_streak(uid)
+    if streak:
+        return (f"\U0001f514 Bugun hali mashq qilmadingiz!\n\U0001f525 Streakingiz: <b>{streak} kun</b>. "
+                "Uzilib qolmasin, bitta qisqa mashq yetarli.")
+    return "\U0001f514 Bugun hali mashq qilmadingiz. Bitta qisqa mashq bilan boshlaymiz! \U0001f4aa"
+
+
+def reminder_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="\U0001f3a4 Hozir mashq qilish", callback_data="part:p1")],
+        [InlineKeyboardButton(text="\U0001f515 Eslatmani o'chirish", callback_data="remind")],
+    ])
+
+
+async def reminder_tick():
+    """REMIND_HOUR da, bugun mashq qilmagan (va ilgari kamida bir marta mashq qilgan) foydalanuvchilarga yuboradi."""
+    now = now_local()
+    if now.hour != REMIND_HOUR:
+        return 0
+    today = today_str()
+    rows = db.execute(
+        "SELECT chat_id FROM users WHERE remind = 1 AND (last_remind IS NULL OR last_remind != ?) "
+        "AND EXISTS (SELECT 1 FROM results r WHERE r.chat_id = users.chat_id)",
+        (today,),
+    ).fetchall()
+    sent = 0
+    for r in rows:
+        uid = r["chat_id"]
+        db.execute("UPDATE users SET last_remind=? WHERE chat_id=?", (today, uid))
+        db.commit()
+        _, done = db_streak(uid)
+        if done:
+            continue
+        try:
+            await bot.send_message(uid, reminder_text(uid), reply_markup=reminder_kb())
+            sent += 1
+        except TelegramForbiddenError:
+            db.execute("UPDATE users SET remind=0 WHERE chat_id=?", (uid,))
+            db.commit()
+        except Exception as e:  # noqa: BLE001
+            log.warning("Eslatma yuborilmadi (%s): %s", uid, e)
+        await asyncio.sleep(0.05)
+    return sent
+
+
+async def reminder_loop():
+    while True:
+        try:
+            await reminder_tick()
+        except Exception as e:  # noqa: BLE001
+            log.warning("Eslatma sikli xatosi: %s", e)
+        await asyncio.sleep(60)
+
+
+# ======================= Til va menyu tugmalari =======================
 @dp.callback_query(F.data == "menu")
 async def menu_cb(cb: types.CallbackQuery, state: FSMContext):
     await cb.answer()
-    await state.clear()
+    await reset(state, cb.message.chat.id)
     await cb.message.answer("Bo'limni tanlang:", reply_markup=menu_kb())
 
 
 @dp.callback_query(F.data == "chlang")
 async def change_lang(cb: types.CallbackQuery, state: FSMContext):
     await cb.answer()
-    await state.clear()
+    await reset(state, cb.message.chat.id)
     await cb.message.answer("Tilni tanlang:", reply_markup=lang_kb())
 
 
 @dp.callback_query(F.data.startswith("lang:"))
 async def set_lang(cb: types.CallbackQuery, state: FSMContext):
     await cb.answer()
-    await state.clear()
+    await reset(state, cb.message.chat.id)
     lang = cb.data.split(":")[1]
     USER_LANG[cb.message.chat.id] = lang
     db_set_lang(cb.message.chat.id, lang)
     await cb.message.answer(f"Til: {LANGS[lang]['label']}\nBo'limni tanlang:", reply_markup=menu_kb())
 
 
-# ---------------- SPEAKING ----------------
+# ======================= Pastdagi doimiy menyu tugmalari =======================
+@dp.message(F.text.in_(MENU_TEXTS))
+async def menu_text(message: types.Message, state: FSMContext):
+    chat_id, t = message.chat.id, message.text
+    # Imtihon vaqtida tasodifan bosilib ketmasligi uchun: faqat ma'lumot tugmalari ishlaydi
+    if chat_id in MOCKS and t not in (BTN_STATS, BTN_TOP, BTN_REMIND):
+        await message.answer("\U0001f3c1 Mock imtihon davom etmoqda. To'xtatish uchun /cancel yozing.")
+        return
+    if t == BTN_STATS:
+        await message.answer(format_stats(chat_id))
+    elif t == BTN_TOP:
+        await message.answer(format_top(chat_id), reply_markup=top_kb())
+    elif t == BTN_REMIND:
+        await message.answer(remind_text(db_toggle_remind(chat_id)))
+    elif t == BTN_BACK:
+        await reset(state, chat_id)
+        await message.answer("Bo'limni tanlang:", reply_markup=menu_kb())
+    elif t == BTN_SPEAK:
+        await reset(state, chat_id)
+        await message.answer("\U0001f3a4 Speaking bo'limi. Mashq turini tanlang:", reply_markup=speaking_kb())
+    elif t == BTN_WRITE:
+        await reset(state, chat_id)
+        await message.answer("\u270d\ufe0f Writing turini tanlang:", reply_markup=writing_kb())
+    elif t in (BTN_READ, BTN_LISTEN):
+        await reset(state, chat_id)
+        await send_items_list(chat_id, "reading" if t == BTN_READ else "listening")
+    elif t == BTN_FULL:
+        await reset(state, chat_id)
+        await fullmock_prompt(chat_id)
+    elif t == BTN_LANG:
+        await reset(state, chat_id)
+        await message.answer("Tilni tanlang:", reply_markup=lang_kb())
+    elif t == BTN_SPMOCK:
+        await reset(state, chat_id)
+        await start_speaking_mock(chat_id, state)
+    elif t in SP_BUTTONS:
+        await reset(state, chat_id)
+        await ask_question(chat_id, state, SP_BUTTONS[t], [])
+    elif t in WR_BUTTONS:
+        await reset(state, chat_id)
+        if not await start_writing(chat_id, state, WR_BUTTONS[t]):
+            await message.answer("Bu til uchun hozircha vazifa yo'q.", reply_markup=menu_kb())
+
+
+# ======================= SPEAKING =======================
 async def ask_question(chat_id: int, state: FSMContext, part: str, queue: list[str]):
     lang = lang_of(chat_id)
-    q = random.choice(CONTENT[lang]["speaking"][part])
     prev = (await state.get_data()).get("results", [])
+
+    if part == "p12" and PICTURES:
+        pic = random.choice(PICTURES)
+        qs = (pic.get("q") or {}).get(lang) or (pic.get("q") or {}).get("en") or []
+        shown = await send_picture(chat_id, pic)
+        header = f"<b>{PART_NAMES['p12']}</b> ({LANGS[lang]['label']})\n\n"
+        if not shown:
+            desc = (pic.get("desc") or {}).get(lang) or (pic.get("desc") or {}).get("en") or ""
+            header += f"\U0001f5bc <i>Rasm yuklanmadi. Rasm tavsifi: {esc(desc)}</i>\n\n"
+        body = "\n".join(f"{i}. {esc(q)}" for i, q in enumerate(qs, 1))
+        eval_q = (
+            f"Picture description task. The candidate is shown this photo: {pic['prompt']} "
+            "The candidate must answer: " + " ".join(f"({i}) {q}" for i, q in enumerate(qs, 1))
+        )
+        await state.set_state(Exam.waiting_voice)
+        await state.update_data(part="p12", question=eval_q, queue=queue, results=prev, lang=lang)
+        await bot.send_message(
+            chat_id,
+            header + body + f"\n\n\u23f1 Tavsiya: ~{PART_TIME['p12']} soniya. "
+            "Javobni <b>ovozli xabar</b> qilib yuboring.",
+        )
+        return
+
+    if part == "p12":  # rasmlar yo'q bo'lsa
+        part = "p1"
+    q = random.choice(CONTENT[lang]["speaking"][part])
     await state.set_state(Exam.waiting_voice)
     await state.update_data(part=part, question=q, queue=queue, results=prev, lang=lang)
     await bot.send_message(
@@ -448,95 +1283,49 @@ async def ask_question(chat_id: int, state: FSMContext, part: str, queue: list[s
 @dp.callback_query(F.data.startswith("part:"))
 async def pick_part(cb: types.CallbackQuery, state: FSMContext):
     await cb.answer()
-    await state.clear()
+    await reset(state, cb.message.chat.id)
     await ask_question(cb.message.chat.id, state, cb.data.split(":")[1], [])
+
+
+async def start_speaking_mock(chat_id: int, state: FSMContext):
+    queue = (["p12"] if PICTURES else []) + ["p2", "p3"]
+    await ask_question(chat_id, state, "p1", queue)
 
 
 @dp.callback_query(F.data == "mock")
 async def pick_mock(cb: types.CallbackQuery, state: FSMContext):
     await cb.answer()
-    await state.clear()
-    await ask_question(cb.message.chat.id, state, "p1", ["p2", "p3"])
-
-
-def is_quota_error(e: Exception) -> bool:
-    s = str(e)
-    return any(t in s for t in ("429", "RESOURCE_EXHAUSTED", "503", "UNAVAILABLE"))
-
-
-def _parse_json(text: str) -> dict:
-    text = (text or "").strip()
-    text = text[text.find("{"): text.rfind("}") + 1]
-    return json.loads(text)
-
-
-async def evaluate_audio(lang: str, part: str, question: str, audio: bytes, mime: str) -> dict:
-    """Ovozni Gemini'ga yuboradi: transkript + baho bitta so'rovda. Modellar ketma-ket sinaladi."""
-    system = SYSTEM_PROMPT.replace("{language}", LANGS[lang]["exam"])
-    contents = [
-        f"Part: {PART_NAMES[part]}\nQuestion: {question}\n\nEvaluate the candidate's audio answer.",
-        gtypes.Part.from_bytes(data=audio, mime_type=mime),
-    ]
-    # Yangi modellarda temperature/top_p/top_k olib tashlangan \u2014 yubormaymiz.
-    base = dict(system_instruction=system, response_mime_type="application/json")
-    configs = []
-    try:  # eski SDK'da thinking_level bo'lmasa, shu variant o'tkazib yuboriladi
-        configs.append(gtypes.GenerateContentConfig(
-            **base, thinking_config=gtypes.ThinkingConfig(thinking_level=THINKING.upper())
-        ))
-    except Exception as e:  # noqa: BLE001
-        log.warning("thinking_level ishlamadi (google-genai ni yangilang): %s", e)
-    configs.append(gtypes.GenerateContentConfig(**base))  # thinking'siz zaxira variant
-
-    errors: list[str] = []
-    async with GEMINI_SEM:  # so'rovlar navbat bilan ketadi, birdan ko'p yuborilmaydi
-        for attempt in range(RETRY_ROUNDS):
-            quota_hit = False
-            for model in GEMINI_MODELS:  # har bir modelning limiti alohida
-                for cfg in configs:
-                    try:
-                        resp = await gemini.aio.models.generate_content(
-                            model=model, contents=contents, config=cfg
-                        )
-                        return _parse_json(resp.text)
-                    except Exception as e:  # noqa: BLE001
-                        log.warning("Gemini xatosi (%s): %s", model, e)
-                        msg = f"{model}: {str(e)[:250]}"
-                        if msg not in errors:
-                            errors.append(msg)
-                        if is_quota_error(e):
-                            quota_hit = True
-                            break  # bu modelda limit \u2014 keyingi modelga o'tamiz
-            if not quota_hit:
-                break
-            await asyncio.sleep(3 * (attempt + 1))  # limit vaqtinchalik bo'lsa, kutib qayta urinadi
-    raise RuntimeError("\n".join(errors) or "Gemini javob bermadi")
+    await reset(state, cb.message.chat.id)
+    await start_speaking_mock(cb.message.chat.id, state)
 
 
 def format_result(ev: dict) -> str:
-    mistakes = "\n".join(
-        f"\u2022 \u274c {esc(m.get('said', ''))}\n  \u2705 {esc(m.get('correct', ''))}\n  \U0001f4a1 {esc(m.get('why', ''))}"
-        for m in ev.get("mistakes", [])[:5]
-    ) or "\u2014"
-    strengths = "\n".join(f"\u2022 {esc(s)}" for s in ev.get("strengths", []))
-    advice = "\n".join(f"\u2022 {esc(a)}" for a in ev.get("advice", []))
-    return (
-        f"\U0001f4ca <b>Natija: {esc(ev.get('score', '?'))}/75 ({esc(ev.get('level', '?'))})</b>\n"
-        f"Fluency {esc(ev.get('fluency', '?'))} \u00b7 Vocabulary {esc(ev.get('vocabulary', '?'))} \u00b7 "
-        f"Grammar {esc(ev.get('grammar', '?'))} \u00b7 Pronunciation {esc(ev.get('pronunciation', '?'))} \u00b7 "
-        f"Task {esc(ev.get('task', '?'))}\n\n"
-        f"\U0001f44d <b>Kuchli tomonlar</b>\n{strengths}\n\n"
-        f"\U0001f6e0 <b>Xatolar</b>\n{mistakes}\n\n"
-        f"\U0001f4c8 <b>Maslahat</b>\n{advice}\n\n"
-        f"\U0001f5e3 <b>Namunaviy javob</b>\n{esc(ev.get('improved_answer', ''))}"
-    )
+    return "\n\n".join([
+        f"\U0001f4ca <b>Natija: {esc(ev.get('score', '?'))}/75 \u2014 "
+        f"{esc(ev.get('level_label') or level_label(ev.get('score', 0)))}</b>\n\n"
+        + fmt_criteria(ev, SPEAK_CRITERIA),
+        f"\U0001f44d <b>Kuchli tomonlar</b>\n{fmt_bullets(ev.get('strengths'))}",
+        f"\U0001f6e0 <b>Xatolar tahlili</b>\n{fmt_mistakes(ev.get('mistakes'))}",
+    ])
 
 
 @dp.message(Exam.waiting_voice, F.voice | F.audio)
 async def got_voice(message: types.Message, state: FSMContext):
+    chat_id = message.chat.id
     data = await state.get_data()
     part, question, lang = data["part"], data["question"], data.get("lang", "en")
     queue, results = data.get("queue", []), data.get("results", [])
+    mock = chat_id in MOCKS
+
+    left = usage_left(chat_id)
+    if left is not None and left <= 0:
+        await message.answer(limit_text())
+        if mock:
+            await state.clear()
+            await mock_step_done(chat_id, state, None)
+        return
+    if mock:
+        _cancel_timer(MOCKS[chat_id])
 
     note = await message.answer("\u23f3 Javobingiz tahlil qilinmoqda...")
     file_obj = message.voice or message.audio
@@ -546,31 +1335,41 @@ async def got_voice(message: types.Message, state: FSMContext):
         await bot.download(file_obj, destination=buf)
         ev = await evaluate_audio(lang, part, question, buf.getvalue(), mime)
     except Exception as e:  # noqa: BLE001
-        if is_quota_error(e):
-            await note.edit_text("\u23f3 Hozir server band (limit). 1 daqiqadan keyin qayta yuborib ko'ring.")
-        else:
-            await note.edit_text(f"\u274c Xatolik: {esc(e)}\nBiroz kutib, qayta yuborib ko'ring.")
+        await note.edit_text(eval_error_text(e))
+        if mock:
+            mock_rearm(chat_id)
         return
 
+    usage_add(chat_id)
     await note.delete()
-    transcript = f"\U0001f4dd <b>Siz aytganingiz:</b>\n<i>{esc(ev.get('transcript', ''))}</i>"
-    await send_long(message.chat.id, transcript + "\n\n" + format_result(ev))
-    results.append(ev.get("score", 0))
+    transcript = f"\U0001f4dd <b>Siz aytganingiz:</b>\n<i>{esc(str(ev.get('transcript', '')).replace(chr(10), ' '))}</i>"
+    await send_long(chat_id, transcript + "\n\n" + format_result(ev))
+    score = num(ev.get("score", 0))
+    results.append(score)
+    sp_pct = max(0.0, min(100.0, score / 75 * 100))
     try:
-        sp_pct = max(0.0, min(100.0, float(ev.get("score", 0)) / 75 * 100))
-        db_add_result(message.chat.id, "speaking", part, lang, sp_pct, f"{ev.get('score', 0)}/75")
+        db_add_result(chat_id, "speaking", part, lang, sp_pct, f"{ev.get('score', 0)}/75")
     except Exception as e:  # noqa: BLE001
         log.warning("Natijani saqlab bo'lmadi: %s", e)
+    spoken = str(ev.get("transcript", "")).strip()
+    if len(spoken.split()) >= 3:
+        await send_extras(
+            chat_id, evaluate_extras(lang, "speaking", question, spoken, ev.get("mistakes")), "improved_answer"
+        )
 
+    if mock:
+        await state.clear()
+        await mock_step_done(chat_id, state, round(sp_pct))
+        return
     if queue:
         await state.update_data(results=results)
-        await ask_question(message.chat.id, state, queue[0], queue[1:])
+        await ask_question(chat_id, state, queue[0], queue[1:])
     else:
         if len(results) > 1:
             avg = round(sum(results) / len(results))
             await message.answer(f"\U0001f3c1 <b>Mock yakuni: o'rtacha {avg}/75</b>")
         await state.clear()
-        await message.answer("Yana mashq qilamizmi?", reply_markup=menu_kb())
+        await message.answer("Yana mashq qilamizmi?\n" + footer(chat_id), reply_markup=menu_kb())
 
 
 @dp.message(Exam.waiting_voice)
@@ -578,18 +1377,128 @@ async def need_voice(message: types.Message):
     await message.answer("Iltimos, javobni <b>ovozli xabar</b> ko'rinishida yuboring \U0001f3a4")
 
 
-# ---------------- READING / LISTENING ----------------
+# ======================= WRITING =======================
+async def start_writing(chat_id: int, state: FSMContext, wtype: str) -> bool:
+    lang = lang_of(chat_id)
+    prompts = CONTENT.get(lang, {}).get("writing", {}).get(wtype, [])
+    if not prompts:
+        return False
+    task = random.choice(prompts)
+    title, words, mins = WR_INFO[wtype]
+    await state.set_state(Exam.waiting_text)
+    await state.update_data(wtype=wtype, task=task, lang=lang)
+    await bot.send_message(
+        chat_id,
+        f"<b>\u270d\ufe0f Writing: {title}</b> ({LANGS[lang]['label']})\n\n{esc(task)}\n\n"
+        f"\U0001f4cf Tavsiya: ~{words} so'z, ~{mins} daqiqa. Javobingizni <b>matn</b> ko'rinishida yuboring.",
+    )
+    return True
+
+
+@dp.callback_query(F.data == "wrmenu")
+async def wr_menu(cb: types.CallbackQuery, state: FSMContext):
+    await cb.answer()
+    await reset(state, cb.message.chat.id)
+    rows = [[InlineKeyboardButton(text=f"{WR_INFO[k][0]} (~{WR_INFO[k][1]} so'z)", callback_data=f"wr:{k}")]
+            for k in ("w1", "w2", "w3")]
+    rows.append([InlineKeyboardButton(text="\u2b05\ufe0f Menyu", callback_data="menu")])
+    await cb.message.answer("\u270d\ufe0f Writing turini tanlang:", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+
+
+@dp.callback_query(F.data.startswith("wr:"))
+async def wr_pick(cb: types.CallbackQuery, state: FSMContext):
+    await cb.answer()
+    chat_id = cb.message.chat.id
+    await reset(state, chat_id)
+    wtype = cb.data.split(":")[1]
+    if wtype not in WR_INFO or not await start_writing(chat_id, state, wtype):
+        await cb.message.answer("Bu til uchun hozircha vazifa yo'q.", reply_markup=menu_kb())
+
+
+def format_writing(ev: dict, wc: int) -> str:
+    return "\n\n".join([
+        f"\U0001f4ca <b>Natija: {esc(ev.get('score', '?'))}/75 \u2014 "
+        f"{esc(ev.get('level_label') or level_label(ev.get('score', 0)))}</b> \u00b7 So'zlar: {wc}\n\n"
+        + fmt_criteria(ev, WRITE_CRITERIA),
+        f"\U0001f44d <b>Kuchli tomonlar</b>\n{fmt_bullets(ev.get('strengths'))}",
+        f"\U0001f6e0 <b>Xatolar tahlili</b>\n{fmt_mistakes(ev.get('mistakes'))}",
+    ])
+
+
+@dp.message(Exam.waiting_text, F.text, ~F.text.startswith("/"))
+async def got_text(message: types.Message, state: FSMContext):
+    chat_id = message.chat.id
+    data = await state.get_data()
+    wtype, task, lang = data["wtype"], data["task"], data.get("lang", "en")
+    text = message.text.strip()
+    wc = len(text.split())
+    if wc < MIN_WORDS:
+        await message.answer(f"\u270d\ufe0f Matn juda qisqa ({wc} so'z). Kamida {MIN_WORDS} so'z yozib, qayta yuboring.")
+        return
+    mock = chat_id in MOCKS
+
+    left = usage_left(chat_id)
+    if left is not None and left <= 0:
+        await message.answer(limit_text())
+        if mock:
+            await state.clear()
+            await mock_step_done(chat_id, state, None)
+        return
+    if mock:
+        _cancel_timer(MOCKS[chat_id])
+
+    note = await message.answer("\u23f3 Matningiz tahlil qilinmoqda...")
+    core_task = asyncio.create_task(evaluate_text(lang, wtype, task, text))
+    extras_task = asyncio.create_task(evaluate_extras(lang, "writing", task, text))  # parallel: tezroq
+    try:
+        ev = await core_task
+    except Exception as e:  # noqa: BLE001
+        extras_task.cancel()
+        await note.edit_text(eval_error_text(e))
+        if mock:
+            mock_rearm(chat_id)
+        return
+
+    usage_add(chat_id)
+    await note.delete()
+    score = num(ev.get("score", 0))
+    pct = max(0.0, min(100.0, score / 75 * 100))
+    try:
+        db_add_result(chat_id, "writing", wtype, lang, pct, f"{ev.get('score', 0)}/75")
+    except Exception as e:  # noqa: BLE001
+        log.warning("Natijani saqlab bo'lmadi: %s", e)
+    await send_long(chat_id, format_writing(ev, wc))
+    await send_extras(chat_id, extras_task, "improved_text")
+
+    await state.clear()
+    if mock:
+        await mock_step_done(chat_id, state, round(pct))
+        return
+    await message.answer("Yana mashq qilamizmi?\n" + footer(chat_id), reply_markup=menu_kb())
+
+
+@dp.message(Exam.waiting_text)
+async def need_text(message: types.Message):
+    await message.answer("Iltimos, javobni <b>matn</b> ko'rinishida yuboring \u270d\ufe0f")
+
+
+# ======================= READING / LISTENING =======================
+async def send_items_list(chat_id: int, kind: str):
+    lang = lang_of(chat_id)
+    if not CONTENT.get(lang, {}).get(kind):
+        await bot.send_message(chat_id, "Bu til uchun hozircha mashq yo'q.", reply_markup=menu_kb())
+        return
+    title = "\U0001f4d6 Reading" if kind == "reading" else "\U0001f3a7 Listening"
+    await bot.send_message(
+        chat_id, f"{title} ({LANGS[lang]['label']}). Mashqni tanlang:", reply_markup=items_kb(lang, kind)
+    )
+
+
 @dp.callback_query(F.data.startswith("list:"))
 async def list_items(cb: types.CallbackQuery, state: FSMContext):
     await cb.answer()
-    await state.clear()
-    kind = cb.data.split(":")[1]
-    lang = lang_of(cb.message.chat.id)
-    if not CONTENT[lang].get(kind):
-        await cb.message.answer("Bu til uchun hozircha mashq yo'q.", reply_markup=menu_kb())
-        return
-    title = "\U0001f4d6 Reading" if kind == "reading" else "\U0001f3a7 Listening"
-    await cb.message.answer(f"{title} ({LANGS[lang]['label']}). Mashqni tanlang:", reply_markup=items_kb(lang, kind))
+    await reset(state, cb.message.chat.id)
+    await send_items_list(cb.message.chat.id, cb.data.split(":")[1])
 
 
 def _tts_bytes(text: str, lang_code: str) -> bytes:
@@ -614,16 +1523,9 @@ async def send_listening_audio(chat_id: int, lang: str, idx: int, item: dict):
     AUDIO_CACHE[key] = msg.audio.file_id
 
 
-@dp.callback_query(F.data.startswith("item:"))
-async def pick_item(cb: types.CallbackQuery, state: FSMContext):
-    await cb.answer()
-    await state.clear()
-    _, kind, idx = cb.data.split(":")
-    idx = int(idx)
-    chat_id = cb.message.chat.id
+async def start_quiz(chat_id: int, state: FSMContext, kind: str, idx: int) -> bool:
     lang = lang_of(chat_id)
     item = CONTENT[lang][kind][idx]
-
     if kind == "reading":
         await send_long(chat_id, f"<b>{esc(item['title'])}</b>\n\n{esc(item['text'])}")
     else:
@@ -632,13 +1534,22 @@ async def pick_item(cb: types.CallbackQuery, state: FSMContext):
             await send_listening_audio(chat_id, lang, idx, item)
         except Exception as e:  # noqa: BLE001
             await note.edit_text(f"\u274c Audio xatosi: {esc(e)}")
-            return
+            return False
         await note.delete()
         await bot.send_message(chat_id, "Audioni tinglang (qayta tinglash mumkin), so'ng savollarga javob bering.")
-
     await state.set_state(Exam.quiz)
     await state.update_data(lang=lang, kind=kind, idx=idx, qi=0, score=0)
     await send_question(chat_id, state)
+    return True
+
+
+@dp.callback_query(F.data.startswith("item:"))
+async def pick_item(cb: types.CallbackQuery, state: FSMContext):
+    await cb.answer()
+    chat_id = cb.message.chat.id
+    await reset(state, chat_id)
+    _, kind, idx = cb.data.split(":")
+    await start_quiz(chat_id, state, kind, int(idx))
 
 
 async def send_question(chat_id: int, state: FSMContext):
@@ -653,19 +1564,8 @@ async def send_question(chat_id: int, state: FSMContext):
     kb = InlineKeyboardMarkup(inline_keyboard=[[
         InlineKeyboardButton(text=LET[i], callback_data=f"ans:{i}") for i in range(len(q["options"]))
     ]])
-    await bot.send_message(chat_id, "\n".join(lines), reply_markup=kb)
-
-
-def level_from_pct(pct: int) -> str:
-    if pct >= 85:
-        return "C1"
-    if pct >= 70:
-        return "B2"
-    if pct >= 50:
-        return "B1"
-    if pct >= 30:
-        return "A2"
-    return "A1"
+    msg = await bot.send_message(chat_id, "\n".join(lines), reply_markup=kb)
+    await state.update_data(qmsg=msg.message_id)
 
 
 @dp.callback_query(Exam.quiz, F.data.startswith("ans:"))
@@ -673,6 +1573,9 @@ async def on_answer(cb: types.CallbackQuery, state: FSMContext):
     await cb.answer()
     d = await state.get_data()
     chat_id = cb.message.chat.id
+    if d.get("qmsg") != cb.message.message_id:  # eski yoki ikki marta bosilgan tugma
+        return
+    await state.update_data(qmsg=None)
     try:
         await cb.message.edit_reply_markup(reply_markup=None)
     except Exception: pass  # noqa: BLE001,E701
@@ -704,6 +1607,13 @@ async def on_answer(cb: types.CallbackQuery, state: FSMContext):
         db_add_result(chat_id, d["kind"], "", d["lang"], pct, f"{score}/{total}")
     except Exception as e:  # noqa: BLE001
         log.warning("Natijani saqlab bo'lmadi: %s", e)
+
+    if chat_id in MOCKS:
+        await state.clear()
+        await bot.send_message(chat_id, f"\u2705 Bosqich natijasi: <b>{score}/{total} ({pct}%)</b>")
+        await mock_step_done(chat_id, state, pct)
+        return
+
     text = (
         f"\U0001f3c1 <b>Natija: {score}/{total} ({pct}%)</b>\n"
         f"Taxminiy daraja: <b>{level_from_pct(pct)}</b> (yo'naltiruvchi baho)"
@@ -712,16 +1622,651 @@ async def on_answer(cb: types.CallbackQuery, state: FSMContext):
         text += f"\n\n\U0001f4dc <b>Matn (transcript):</b>\n<tg-spoiler>{esc(item['script'])}</tg-spoiler>"
     await send_long(chat_id, text)
     await state.clear()
-    await bot.send_message(chat_id, "Yana mashq qilamizmi?", reply_markup=menu_kb())
+    await bot.send_message(chat_id, "Yana mashq qilamizmi?\n" + footer(chat_id), reply_markup=menu_kb())
 
 
+# ======================= TO'LIQ MOCK IMTIHON (taymer bilan) =======================
+MOCKS: dict[int, dict] = {}
+_TOKENS = itertools.count(1)
+
+
+def build_mock_plan(lang: str) -> list:
+    """[(tur, ichki tur, vaqt soniyada), ...] \u2014 mavjud kontentga qarab."""
+    c = CONTENT.get(lang, {})
+    plan = []
+    if c.get("listening"):
+        plan.append(("listening", None, 6 * 60))
+    if c.get("reading"):
+        plan.append(("reading", None, 8 * 60))
+    w = c.get("writing", {})
+    if w.get("w1"):
+        plan.append(("writing", "w1", 8 * 60))
+    if w.get("w3"):
+        plan.append(("writing", "w3", 20 * 60))
+    sp = c.get("speaking", {})
+    if sp.get("p1"):
+        plan.append(("speaking", "p1", 90))
+    if PICTURES:
+        plan.append(("speaking", "p12", 150))
+    if sp.get("p2"):
+        plan.append(("speaking", "p2", 240))
+    if sp.get("p3"):
+        plan.append(("speaking", "p3", 240))
+    return plan
+
+
+def step_label(kind: str, sub) -> str:
+    if kind == "listening":
+        return "\U0001f3a7 Listening"
+    if kind == "reading":
+        return "\U0001f4d6 Reading"
+    if kind == "writing":
+        return "\u270d\ufe0f Writing - " + {"w1": "Task 1 (xat)", "w3": "Task 2 (esse)"}.get(sub, str(sub))
+    return "\U0001f3a4 Speaking " + {"p1": "1.1", "p12": "1.2 (rasm)", "p2": "2", "p3": "3"}.get(sub, str(sub))
+
+
+def _cancel_timer(m: dict):
+    t = m.get("task")
+    m["task"] = None
+    if t is not None and t is not asyncio.current_task():
+        t.cancel()
+
+
+def abort_mock(chat_id: int):
+    m = MOCKS.pop(chat_id, None)
+    if m:
+        _cancel_timer(m)
+
+
+async def _mock_timer(chat_id: int, secs: int, token: int):
+    try:
+        if secs > 180:
+            await asyncio.sleep(secs - 60)
+            m = MOCKS.get(chat_id)
+            if not m or m.get("token") != token:
+                return
+            await bot.send_message(chat_id, "\u23f1 <b>1 daqiqa qoldi!</b>")
+            await asyncio.sleep(60)
+        else:
+            await asyncio.sleep(secs)
+        await mock_timeout(chat_id, token)
+    except asyncio.CancelledError:
+        pass
+    except Exception as e:  # noqa: BLE001
+        log.warning("Taymer xatosi: %s", e)
+
+
+def mock_set_timer(chat_id: int, secs: int, token: int):
+    m = MOCKS.get(chat_id)
+    if not m:
+        return
+    _cancel_timer(m)
+    m["task"] = asyncio.create_task(_mock_timer(chat_id, secs, token))
+
+
+def mock_rearm(chat_id: int):
+    """Tahlil xatosi bo'lganda: qolgan vaqt bilan (kamida 30 soniya) taymerni qayta yoqadi."""
+    m = MOCKS.get(chat_id)
+    if m:
+        mock_set_timer(chat_id, max(30, int(m["deadline"] - time.time())), m["token"])
+
+
+async def mock_run_step(chat_id: int, state: FSMContext):
+    m = MOCKS.get(chat_id)
+    if not m:
+        return
+    kind, sub, secs = m["steps"][m["i"]]
+    token = m["token"] = next(_TOKENS)
+    m["deadline"] = time.time() + secs
+    await bot.send_message(
+        chat_id,
+        f"<b>Bosqich {m['i'] + 1}/{len(m['steps'])}: {step_label(kind, sub)}</b>\n"
+        f"\u23f1 Vaqt: <b>{fmt_secs(secs)}</b>",
+    )
+    lang, ok = m["lang"], True
+    if kind in ("listening", "reading"):
+        ok = await start_quiz(chat_id, state, kind, random.randrange(len(CONTENT[lang][kind])))
+    elif kind == "writing":
+        ok = await start_writing(chat_id, state, sub)
+    else:
+        await ask_question(chat_id, state, sub, [])
+    if MOCKS.get(chat_id) is not m or m.get("token") != token:
+        return  # bu orada imtihon to'xtatilgan yoki boshqa bosqichga o'tgan
+    if not ok:
+        await bot.send_message(chat_id, "\u26a0\ufe0f Bu bosqichni boshlab bo'lmadi, o'tkazib yuboramiz.")
+        await mock_step_done(chat_id, state, None)
+        return
+    mock_set_timer(chat_id, secs, token)
+
+
+async def mock_step_done(chat_id: int, state: FSMContext, pct):
+    m = MOCKS.get(chat_id)
+    if not m:
+        return
+    _cancel_timer(m)
+    kind, sub, _ = m["steps"][m["i"]]
+    m["scores"].append((step_label(kind, sub), pct))
+    m["i"] += 1
+    if m["i"] < len(m["steps"]):
+        await mock_run_step(chat_id, state)
+    else:
+        await mock_finish(chat_id)
+
+
+async def mock_timeout(chat_id: int, token: int):
+    m = MOCKS.get(chat_id)
+    if not m or m.get("token") != token:
+        return
+    state = make_ctx(chat_id)
+    kind, sub, _ = m["steps"][m["i"]]
+    await bot.send_message(chat_id, "\u23f1 <b>Vaqt tugadi!</b> Keyingi bosqichga o'tamiz.")
+    pct = None
+    if kind in ("listening", "reading"):
+        d = await state.get_data()
+        if d.get("kind") == kind and "idx" in d:
+            item = CONTENT[d["lang"]][kind][d["idx"]]
+            total = len(item["questions"])
+            pct = round(100 * d.get("score", 0) / total)  # javob berilmaganlar xato hisoblanadi
+            try:
+                db_add_result(chat_id, kind, "", d["lang"], pct, f"{d.get('score', 0)}/{total} (vaqt tugadi)")
+            except Exception as e:  # noqa: BLE001
+                log.warning("Natijani saqlab bo'lmadi: %s", e)
+            if d.get("qmsg"):
+                try:
+                    await bot.edit_message_reply_markup(chat_id=chat_id, message_id=d["qmsg"], reply_markup=None)
+                except Exception:  # noqa: BLE001
+                    pass
+    await state.clear()
+    await mock_step_done(chat_id, state, pct)
+
+
+async def mock_finish(chat_id: int):
+    m = MOCKS.pop(chat_id, None)
+    if not m:
+        return
+    _cancel_timer(m)
+    vals = [(p if p is not None else 0) for _, p in m["scores"]]
+    overall = round(sum(vals) / len(vals)) if vals else 0
+    lines = ["\U0001f3c1 <b>Mock imtihon yakunlandi!</b>", ""]
+    for label, p in m["scores"]:
+        lines.append(f"{label}: <b>{p}%</b>" if p is not None else f"{label}: o'tkazib yuborildi (0%)")
+    lines += ["", f"\U0001f4ca Umumiy: <b>{overall}%</b> \u00b7 Taxminiy daraja: <b>{level_from_pct(overall)}</b>"]
+    try:
+        db_add_result(chat_id, "mock", "", m["lang"], overall, f"{len(m['scores'])} bosqich")
+    except Exception as e:  # noqa: BLE001
+        log.warning("Natijani saqlab bo'lmadi: %s", e)
+    ft = footer(chat_id)
+    if ft:
+        lines += ["", ft]
+    await bot.send_message(chat_id, "\n".join(lines), reply_markup=menu_kb())
+
+
+async def fullmock_prompt(chat_id: int):
+    lang = lang_of(chat_id)
+    plan = build_mock_plan(lang)
+    if not plan:
+        await bot.send_message(chat_id, "Bu til uchun mock imtihon tarkibi topilmadi.", reply_markup=menu_kb())
+        return
+    need = sum(1 for k, _, _ in plan if k in ("writing", "speaking"))
+    left = usage_left(chat_id)
+    lines = [f"\U0001f3c1 <b>To'liq mock imtihon</b> ({LANGS[lang]['label']})", ""]
+    for i, (k, sub, secs) in enumerate(plan, 1):
+        lines.append(f"{i}. {step_label(k, sub)} \u2014 {fmt_secs(secs)}")
+    total_min = sum(s for _, _, s in plan) // 60
+    lines += [
+        "",
+        f"Jami: ~{total_min} daqiqa. Har bosqichda taymer ishlaydi: vaqt tugasa, bot keyingi bosqichga "
+        "avtomatik o'tadi (javob berilmagan bosqich 0% hisoblanadi).",
+        f"AI tahlil kerak: <b>{need}</b> ta (Writing va Speaking). To'xtatish: /cancel",
+    ]
+    if left is not None and left < need:
+        lines += ["", f"\u26d4 Bugun AI tahlil limiti yetarli emas (qoldi: {left}). Ertaga urinib ko'ring."]
+        await bot.send_message(chat_id, "\n".join(lines), reply_markup=menu_kb())
+        return
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="\u25b6\ufe0f Boshlash", callback_data="fullmock:go")],
+        [InlineKeyboardButton(text="\u2b05\ufe0f Menyu", callback_data="menu")],
+    ])
+    await bot.send_message(chat_id, "\n".join(lines), reply_markup=kb)
+
+
+@dp.callback_query(F.data == "fullmock")
+async def fullmock_info(cb: types.CallbackQuery, state: FSMContext):
+    await cb.answer()
+    await reset(state, cb.message.chat.id)
+    await fullmock_prompt(cb.message.chat.id)
+
+
+@dp.callback_query(F.data == "fullmock:go")
+async def fullmock_go(cb: types.CallbackQuery, state: FSMContext):
+    await cb.answer()
+    chat_id = cb.message.chat.id
+    await reset(state, chat_id)
+    lang = lang_of(chat_id)
+    plan = build_mock_plan(lang)
+    if not plan:
+        return
+    MOCKS[chat_id] = {"lang": lang, "steps": plan, "i": 0, "scores": [], "token": 0, "task": None, "deadline": 0.0}
+    await bot.send_message(chat_id, "\U0001f3c1 <b>Mock imtihon boshlandi!</b> Omad! To'xtatish: /cancel")
+    await mock_run_step(chat_id, state)
+
+
+# ======================= Qolgan xabarlar =======================
 @dp.message()
 async def fallback(message: types.Message):
     await message.answer("Boshlash uchun /start yoki /menu bosing.")
 
 
+
+# ======================= VEB-SAYT (brauzerda ishlash) =======================
+INDEX_FILE = Path(__file__).parent / "index.html"
+TTS_DIR = Path(DB_PATH).parent / "tts"
+
+
+class ApiError(Exception):
+    def __init__(self, status: int, msg: str, code: str = "err"):
+        super().__init__(msg)
+        self.status, self.msg, self.code = status, msg, code
+
+
+def api(fn):
+    """API funksiyasini o'raydi: dict -> JSON, ApiError -> JSON xato, boshqa xatolar -> 500."""
+    async def wrapper(request):
+        try:
+            res = await fn(request)
+            return res if isinstance(res, web.StreamResponse) else web.json_response(res)
+        except ApiError as e:
+            return web.json_response({"error": e.msg, "code": e.code}, status=e.status)
+        except Exception as e:  # noqa: BLE001
+            log.exception("API xatosi: %s", e)
+            return web.json_response({"error": str(e)[:300], "code": "err"}, status=500)
+    return wrapper
+
+
+def web_uid(request) -> int:
+    auth = request.headers.get("Authorization", "")
+    tok = auth[7:].strip() if auth.startswith("Bearer ") else request.query.get("s", "")
+    row = db.execute("SELECT chat_id FROM web_sessions WHERE token=?", (tok,)).fetchone() if tok else None
+    if not row:
+        raise ApiError(401, "Qaytadan kiring", "login")
+    return row["chat_id"]
+
+
+def _user_name(uid: int) -> str:
+    row = db.execute("SELECT name FROM users WHERE chat_id=?", (uid,)).fetchone()
+    return (row["name"] if row and row["name"] else "Foydalanuvchi")
+
+
+def _lang_arg(request, uid: int) -> str:
+    lang = request.query.get("lang") or lang_of(uid)
+    return lang if lang in LANGS else "en"
+
+
+def _check_limit(uid: int):
+    left = usage_left(uid)
+    if left is not None and left <= 0:
+        raise ApiError(429, f"Bugungi AI tahlil limiti tugadi ({DAILY_LIMIT} ta). Ertaga qayta urinib ko'ring.", "limit")
+
+
+def _ai_error(e: Exception) -> ApiError:
+    if is_quota_error(e):
+        return ApiError(429, "Hozir server band (limit). 1 daqiqadan keyin qayta urinib ko'ring.", "quota")
+    return ApiError(502, "AI tahlil qilib bo'lmadi: " + str(e)[:200], "ai")
+
+
+def _pct_from_score(score) -> float:
+    return max(0.0, min(100.0, num(score) / 75 * 100))
+
+
+def stats_data(uid: int) -> dict:
+    total, by_kind, w1, w0, last = db_stats(uid)
+    streak, done = db_streak(uid)
+    return {
+        "n": total["n"], "avg": total["a"], "best": total["m"], "streak": streak, "done_today": done,
+        "by_kind": [{"kind": r["kind"], "n": r["n"], "avg": r["a"]} for r in by_kind],
+        "week": {"n": w1["n"], "avg": w1["a"]}, "prev_week": {"n": w0["n"], "avg": w0["a"]}, "last": last,
+    }
+
+
+def top_data(uid: int) -> dict:
+    rows = db_week_ranking()
+    out = []
+    for i, r in enumerate(rows[:10], 1):
+        out.append({
+            "rank": i, "me": r["uid"] == uid, "n": r["n"], "avg": r["avg_pct"],
+            "name": "Anonim" if (r["anon"] and r["uid"] != uid) else (r["name"] or "Foydalanuvchi"),
+        })
+    me_rank = next((i for i, r in enumerate(rows, 1) if r["uid"] == uid), None)
+    return {
+        "rows": out, "me_rank": me_rank, "week_count": db_week_count(uid), "min_attempts": MIN_ATTEMPTS,
+        "week_start": datetime.fromtimestamp(week_start_ts(), TZ).strftime("%d.%m"),
+    }
+
+
+def me_data(uid: int) -> dict:
+    streak, done = db_streak(uid)
+    row = db.execute("SELECT anon, remind FROM users WHERE chat_id=?", (uid,)).fetchone()
+    return {
+        "uid": uid, "name": _user_name(uid), "lang": lang_of(uid), "streak": streak, "done_today": done,
+        "left": usage_left(uid), "limit": DAILY_LIMIT, "admin": uid in ADMIN_IDS,
+        "anon": bool(row and row["anon"]), "remind": bool(row is None or row["remind"] is None or row["remind"]),
+        "bot": BOT_USERNAME,
+    }
+
+
+async def h_index(request):
+    if not INDEX_FILE.exists():
+        return web.Response(text="index.html topilmadi (bot.py bilan bir papkaga yuklang).", status=404)
+    return web.Response(body=INDEX_FILE.read_bytes(), content_type="text/html", charset="utf-8")
+
+
+async def h_health(request):
+    return web.Response(text="ok")
+
+
+@api
+async def h_login_start(request):
+    now = time.time()
+    for k in [k for k, v in WEB_PENDING.items() if now - v["t"] > WEB_LOGIN_TTL]:
+        WEB_PENDING.pop(k, None)
+    if len(WEB_PENDING) > 5000:
+        raise ApiError(429, "Hozir juda ko'p so'rov. Birozdan keyin urinib ko'ring.", "busy")
+    tok = secrets.token_urlsafe(12)
+    WEB_PENDING[tok] = {"uid": None, "t": now}
+    link = f"https://t.me/{BOT_USERNAME}?start=web_{tok}" if BOT_USERNAME else ""
+    return {"token": tok, "link": link, "bot": BOT_USERNAME}
+
+
+@api
+async def h_login_check(request):
+    tok = request.query.get("token", "")
+    pend = WEB_PENDING.get(tok)
+    if not pend or time.time() - pend["t"] > WEB_LOGIN_TTL:
+        WEB_PENDING.pop(tok, None)
+        return {"status": "expired"}
+    if pend["uid"] is None:
+        return {"status": "pending"}
+    uid = pend["uid"]
+    WEB_PENDING.pop(tok, None)
+    sess = secrets.token_hex(24)
+    db.execute("INSERT INTO web_sessions(token, chat_id, created) VALUES(?,?,?)", (sess, uid, int(time.time())))
+    db.commit()
+    return {"status": "ok", "session": sess, "me": me_data(uid)}
+
+
+@api
+async def h_me(request):
+    return me_data(web_uid(request))
+
+
+@api
+async def h_lang(request):
+    uid = web_uid(request)
+    lang = (await request.json()).get("lang")
+    if lang not in LANGS:
+        raise ApiError(400, "Noma'lum til")
+    USER_LANG[uid] = lang
+    db_set_lang(uid, lang)
+    return {"ok": True, "lang": lang}
+
+
+@api
+async def h_toggle(request):
+    uid = web_uid(request)
+    what = (await request.json()).get("what")
+    if what == "anon":
+        return {"anon": db_toggle_anon(uid)}
+    if what == "remind":
+        return {"remind": db_toggle_remind(uid)}
+    raise ApiError(400, "Noma'lum sozlama")
+
+
+@api
+async def h_content(request):
+    uid = web_uid(request)
+    lang = _lang_arg(request, uid)
+    c = CONTENT.get(lang, {})
+    pics = []
+    for pic in PICTURES:
+        qs = (pic.get("q") or {}).get(lang) or (pic.get("q") or {}).get("en") or []
+        pics.append({"id": pic["id"], "desc": (pic.get("desc") or {}).get(lang) or (pic.get("desc") or {}).get("en") or "", "q": qs})
+    return {
+        "lang": lang,
+        "speaking": {k: c.get("speaking", {}).get(k, []) for k in ("p1", "p2", "p3")},
+        "pictures": pics,
+        "writing": {k: c.get("writing", {}).get(k, []) for k in WR_INFO},
+        "wr_info": {k: list(v) for k, v in WR_INFO.items()},
+        "part_time": PART_TIME,
+        "reading": c.get("reading", []),
+        "listening": [{k: v for k, v in it.items() if k != "audio_file"} for it in c.get("listening", [])],
+        "mock": build_mock_plan(lang),
+        "min_words": MIN_WORDS,
+    }
+
+
+@api
+async def h_tts(request):
+    uid = web_uid(request)
+    lang = _lang_arg(request, uid)
+    try:
+        item = CONTENT[lang]["listening"][int(request.query.get("idx", "0"))]
+    except (KeyError, IndexError, ValueError):
+        raise ApiError(404, "Topilmadi")
+    tag = hashlib.md5((item.get("script") or item.get("title", "")).encode("utf-8")).hexdigest()[:10]
+    path = TTS_DIR / f"{lang}_{tag}.mp3"
+    if not path.exists():
+        af = item.get("audio_file")
+        if af and (Path(__file__).parent / af).exists():
+            data = (Path(__file__).parent / af).read_bytes()
+        else:
+            data = await asyncio.to_thread(_tts_bytes, item["script"], LANGS[lang]["tts"])
+        TTS_DIR.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+    return web.FileResponse(path)
+
+
+@api
+async def h_picture(request):
+    web_uid(request)
+    pic = next((p for p in PICTURES if p["id"] == request.query.get("id")), None)
+    if not pic:
+        raise ApiError(404, "Topilmadi")
+    path, err = await ensure_picture_file(pic)
+    if path is None:
+        raise ApiError(503, "Rasm yaratib bo'lmadi: " + err[:150], "nopic")
+    return web.FileResponse(path)
+
+
+EXTRAS: dict[str, dict] = {}  # xid -> {"uid", "t", "task"}: ikkinchi qism so'rovlari
+
+
+def _start_extras(uid: int, coro) -> str:
+    now = time.time()
+    for k in [k for k, v in EXTRAS.items() if now - v["t"] > 600]:
+        v = EXTRAS.pop(k)
+        v["task"].cancel()
+    task = asyncio.ensure_future(coro)
+    task.add_done_callback(lambda t: t.cancelled() or t.exception())  # "never retrieved" ogohlantirishi chiqmasin
+    xid = secrets.token_urlsafe(9)
+    EXTRAS[xid] = {"uid": uid, "t": now, "task": task}
+    return xid
+
+
+@api
+async def h_extras(request):
+    uid = web_uid(request)
+    xid = (await request.json()).get("xid")
+    item = EXTRAS.get(xid)
+    if not item or item["uid"] != uid:
+        raise ApiError(404, "Qo'shimcha tahlil topilmadi")
+    try:
+        ex = await asyncio.wait_for(asyncio.shield(item["task"]), 90)
+    except Exception as e:  # noqa: BLE001
+        EXTRAS.pop(xid, None)
+        raise _ai_error(e)
+    EXTRAS.pop(xid, None)
+    return {"extras": ex}
+
+
+@api
+async def h_speaking(request):
+    uid = web_uid(request)
+    lang = _lang_arg(request, uid)
+    part = request.query.get("part", "p1")
+    if part not in PART_NAMES:
+        raise ApiError(400, "Noma'lum bo'lim")
+    _check_limit(uid)
+    audio = await request.read()
+    if len(audio) < 2000:
+        raise ApiError(400, "Audio juda qisqa. Qaytadan yozing.", "short")
+    mime = (request.headers.get("Content-Type") or "audio/wav").split(";")[0].strip()
+    if not mime.startswith("audio/"):
+        mime = "audio/wav"
+    if part == "p12":
+        pic = next((p for p in PICTURES if p["id"] == request.query.get("pic")), None)
+        if not pic:
+            raise ApiError(400, "Rasm topilmadi")
+        qs = (pic.get("q") or {}).get(lang) or (pic.get("q") or {}).get("en") or []
+        question = (
+            f"Picture description task. The candidate is shown this photo: {pic['prompt']} "
+            "The candidate must answer: " + " ".join(f"({i}) {q}" for i, q in enumerate(qs, 1))
+        )
+    else:
+        question = (request.query.get("q") or "")[:700]
+    try:
+        ev = await evaluate_audio(lang, part, question, audio, mime)
+    except Exception as e:  # noqa: BLE001
+        raise _ai_error(e)
+    usage_add(uid)
+    pct = _pct_from_score(ev.get("score", 0))
+    db_add_result(uid, "speaking", part, lang, pct, f"{ev.get('score', 0)}/75")
+    spoken = str(ev.get("transcript", "")).strip()
+    xid = _start_extras(uid, evaluate_extras(lang, "speaking", question, spoken, ev.get("mistakes"))) \
+        if len(spoken.split()) >= 3 else None
+    return {"ev": ev, "pct": round(pct), "left": usage_left(uid), "xid": xid}
+
+
+@api
+async def h_writing(request):
+    uid = web_uid(request)
+    body = await request.json()
+    lang = body.get("lang") if body.get("lang") in LANGS else lang_of(uid)
+    wtype = body.get("wtype")
+    if wtype not in WR_INFO:
+        raise ApiError(400, "Noma'lum writing turi")
+    text = (body.get("text") or "").strip()[:6000]
+    wc = len(text.split())
+    if wc < MIN_WORDS:
+        raise ApiError(400, f"Matn juda qisqa ({wc} so'z). Kamida {MIN_WORDS} so'z yozing.", "short")
+    _check_limit(uid)
+    task_text = (body.get("task") or "")[:1500]
+    xid = _start_extras(uid, evaluate_extras(lang, "writing", task_text, text))  # parallel: tezroq
+    try:
+        ev = await evaluate_text(lang, wtype, task_text, text)
+    except Exception as e:  # noqa: BLE001
+        item = EXTRAS.pop(xid, None)
+        if item:
+            item["task"].cancel()
+        raise _ai_error(e)
+    usage_add(uid)
+    pct = _pct_from_score(ev.get("score", 0))
+    db_add_result(uid, "writing", wtype, lang, pct, f"{ev.get('score', 0)}/75")
+    return {"ev": ev, "pct": round(pct), "wc": wc, "left": usage_left(uid), "xid": xid}
+
+
+@api
+async def h_quiz(request):
+    uid = web_uid(request)
+    body = await request.json()
+    lang = body.get("lang") if body.get("lang") in LANGS else lang_of(uid)
+    kind = body.get("kind")
+    try:
+        item = CONTENT[lang][kind][int(body.get("idx"))]
+    except (KeyError, IndexError, ValueError, TypeError):
+        raise ApiError(404, "Mashq topilmadi")
+    if kind not in ("reading", "listening"):
+        raise ApiError(400, "Noma'lum tur")
+    qs = item["questions"]
+    answers = body.get("answers") if isinstance(body.get("answers"), list) else []
+    correct = [q["answer"] for q in qs]
+    score = sum(1 for i, c in enumerate(correct) if i < len(answers) and answers[i] == c)
+    pct = round(100 * score / len(qs)) if qs else 0
+    db_add_result(uid, kind, "", lang, pct, f"{score}/{len(qs)}")
+    return {"score": score, "total": len(qs), "pct": pct, "correct": correct, "level": level_from_pct(pct)}
+
+
+@api
+async def h_mock(request):
+    uid = web_uid(request)
+    body = await request.json()
+    overall = max(0, min(100, round(num(body.get("overall")))))
+    steps = body.get("steps") if isinstance(body.get("steps"), list) else []
+    lang = body.get("lang") if body.get("lang") in LANGS else lang_of(uid)
+    db_add_result(uid, "mock", "", lang, overall, f"{len(steps)} bosqich")
+    return {"ok": True, "level": level_from_pct(overall)}
+
+
+@api
+async def h_stats(request):
+    return stats_data(web_uid(request))
+
+
+@api
+async def h_top(request):
+    return top_data(web_uid(request))
+
+
+def web_app() -> web.Application:
+    app = web.Application(client_max_size=12 * 1024 * 1024)
+    app.add_routes([
+        web.get("/", h_index), web.get("/health", h_health),
+        web.post("/api/login/start", h_login_start), web.get("/api/login/check", h_login_check),
+        web.get("/api/me", h_me), web.post("/api/lang", h_lang), web.post("/api/toggle", h_toggle),
+        web.get("/api/content", h_content), web.get("/api/tts", h_tts), web.get("/api/picture", h_picture),
+        web.post("/api/speaking", h_speaking), web.post("/api/writing", h_writing),
+        web.post("/api/quiz", h_quiz), web.post("/api/mock", h_mock), web.post("/api/extras", h_extras),
+        web.get("/api/stats", h_stats), web.get("/api/top", h_top),
+    ])
+    return app
+
+
+async def start_web():
+    """Veb-serverni botning o'zi bilan birga ishga tushiradi (Railway: 0.0.0.0:$PORT)."""
+    global BOT_USERNAME
+    if not BOT_USERNAME:
+        try:
+            BOT_USERNAME = (await bot.get_me()).username or ""
+        except Exception as e:  # noqa: BLE001
+            log.warning("Bot username olinmadi: %s", e)
+    db.execute("DELETE FROM web_sessions WHERE created < ?", (int(time.time()) - 180 * 86400,))
+    db.commit()
+    runner = web.AppRunner(web_app())
+    await runner.setup()
+    port = int(os.environ.get("PORT", "8080"))
+    await web.TCPSite(runner, "0.0.0.0", port).start()
+    log.info("Veb-sayt ishga tushdi: port %s, bot @%s", port, BOT_USERNAME)
+
+
 async def main():
     logging.basicConfig(level=logging.INFO)
+    try:
+        await bot.set_my_commands([
+            BotCommand(command="menu", description="Asosiy menyu"),
+            BotCommand(command="stats", description="Mening statistikam"),
+            BotCommand(command="top", description="Haftalik reyting"),
+            BotCommand(command="limit", description="Bugungi AI tahlil limiti"),
+            BotCommand(command="reminder", description="Kunlik eslatmani yoqish/o'chirish"),
+            BotCommand(command="anon", description="Reytingda ismni yashirish"),
+            BotCommand(command="site", description="Veb-sayt"),
+            BotCommand(command="cancel", description="Imtihonni to'xtatish"),
+        ])
+    except Exception as e:  # noqa: BLE001
+        log.warning("Buyruqlar menyusini o'rnatib bo'lmadi: %s", e)
+    background = asyncio.create_task(reminder_loop())  # noqa: F841
+    try:
+        await start_web()
+    except Exception as e:  # noqa: BLE001
+        log.warning("Veb-sayt ishga tushmadi (bot ishlashda davom etadi): %s", e)
     await dp.start_polling(bot)
 
 
