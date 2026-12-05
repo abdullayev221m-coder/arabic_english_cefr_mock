@@ -29,6 +29,7 @@ from aiogram.types import (
     BufferedInputFile,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    InputMediaPhoto,
     KeyboardButton,
     ReplyKeyboardMarkup,
 )
@@ -118,15 +119,14 @@ def _clean_content() -> None:
             sec[kind] = good
 
 
-def _merge_extra() -> None:
-    """content_extra.json dagi qo'shimcha savollar, writing va rasmlarni qo'shadi."""
-    p = Path(__file__).parent / "content_extra.json"
+def _merge_file(p: Path) -> None:
+    """Qo'shimcha kontent faylidagi savollar, writing va rasmlarni qo'shadi."""
     if not p.exists():
         return
     try:
         extra = json.loads(p.read_text(encoding="utf-8"))
     except Exception as e:  # noqa: BLE001
-        log.warning("content_extra.json o'qilmadi (JSON buzilgan bo'lishi mumkin): %s", e)
+        log.warning("%s o'qilmadi (JSON buzilgan bo'lishi mumkin): %s", p.name, e)
         return
     if not isinstance(extra, dict):
         return
@@ -146,6 +146,11 @@ def _merge_extra() -> None:
                 lst = base.setdefault(kind, [])
                 titles = {it.get("title") for it in lst if isinstance(it, dict)}
                 lst += [it for it in val if isinstance(it, dict) and it.get("title") not in titles]
+
+
+def _merge_extra() -> None:
+    for name in ("content_extra.json", "content_book.json"):  # kitob savollari va rasmlari alohida faylda
+        _merge_file(Path(__file__).parent / name)
 
 
 _add_pictures(CONTENT.pop("pictures", []))  # hammasi content.json ga joylangan bo'lsa ham ishlaydi
@@ -815,8 +820,52 @@ async def ensure_picture_file(pic: dict):
         return path, ""
 
 
+def pictures_for(lang: str) -> list:
+    """Shu til uchun rasmli savollar (kitob rasmlari faqat o'z tili uchun)."""
+    return [p for p in PICTURES if not p.get("langs") or lang in p["langs"]]
+
+
+def book_pic_paths(pic: dict) -> list:
+    """Kitob rasmlari JSON ichida base64 ko'rinishida: diskka yozib, fayl yo'llarini qaytaradi."""
+    PIC_DIR.mkdir(parents=True, exist_ok=True)
+    paths = []
+    for i, b in enumerate(pic.get("data") or []):
+        f = PIC_DIR / f"{pic['id']}_{i}.jpg"
+        if not f.exists():
+            f.write_bytes(base64.b64decode(b))
+        paths.append(f)
+    return paths
+
+
+async def send_picture_pair(chat_id: int, pic: dict) -> bool:
+    """Ikki rasmni bitta albom qilib yuboradi; Telegram file_id lari keshlanadi."""
+    try:
+        paths = book_pic_paths(pic)
+    except Exception as e:  # noqa: BLE001
+        log.warning("Kitob rasmlari ochilmadi (%s): %s", pic["id"], e)
+        return False
+    keys = [f"{pic['id']}#{i}" for i in range(len(paths))]
+    for use_cache in (True, False):
+        media = []
+        for k, path in zip(keys, paths):
+            fid = pic_file_id(k) if use_cache else None
+            media.append(InputMediaPhoto(media=fid or BufferedInputFile(path.read_bytes(), filename=path.name)))
+        try:
+            msgs = await bot.send_media_group(chat_id, media)
+        except Exception as e:  # noqa: BLE001
+            log.warning("Rasmlar albomi yuborilmadi (%s, kesh=%s): %s", pic["id"], use_cache, e)
+            continue
+        for k, m in zip(keys, msgs):
+            if m.photo and not pic_file_id(k):
+                pic_set_file_id(k, m.photo[-1].file_id)
+        return True
+    return False
+
+
 async def send_picture(chat_id: int, pic: dict) -> bool:
     """Rasmni yuboradi (avval Telegram file_id keshidan). Muvaffaqiyatli bo'lsa True."""
+    if pic.get("data"):
+        return await send_picture_pair(chat_id, pic)
     try:
         await bot.send_chat_action(chat_id, "upload_photo")
     except Exception:  # noqa: BLE001
@@ -1075,6 +1124,7 @@ async def admin_cmd(message: types.Message):
     active_week = q("SELECT COUNT(DISTINCT chat_id) FROM results WHERE ts >= ?", week_start_ts())
     results_all = q("SELECT COUNT(*) FROM results")
     ai_today = q("SELECT COALESCE(SUM(n), 0) FROM usage WHERE day = ?", today_str())
+    gen_total = len([p for p in PICTURES if not p.get("data")])
     pics_ready = len(list(PIC_DIR.glob("*.png"))) if PIC_DIR.exists() else 0
     await message.answer(
         "\U0001f6e0 <b>Admin statistika</b>\n\n"
@@ -1082,29 +1132,30 @@ async def admin_cmd(message: types.Message):
         f"Faol bugun: <b>{active_today}</b> \u00b7 shu hafta: <b>{active_week}</b>\n"
         f"Jami natijalar: <b>{results_all}</b>\n"
         f"Bugungi AI tahlillar: <b>{ai_today}</b> (limit: {DAILY_LIMIT}/kishi)\n"
-        f"Tayyor rasmlar: <b>{pics_ready}/{len(PICTURES)}</b>\n\n"
+        f"Tayyor rasmlar: <b>{pics_ready}/{gen_total}</b> \u00b7 kitob rasmlari: <b>{len(PICTURES) - gen_total}</b> juft\n\n"
         "Buyruqlar: /broadcast, /genpics, /remindtest"
     )
 
 
 @dp.message(Command("genpics"), F.from_user.id.in_(ADMIN_IDS))
 async def genpics_cmd(message: types.Message):
-    if not PICTURES:
-        await message.answer("content_extra.json da 'pictures' topilmadi.")
+    todo = [p for p in PICTURES if not p.get("data")]  # kitob rasmlari tayyor, yaratilmaydi
+    if not todo:
+        await message.answer("Yaratiladigan rasm yo'q (content_extra.json da 'pictures' topilmadi).")
         return
-    note = await message.answer(f"\U0001f5bc Rasmlar tayyorlanmoqda: 0/{len(PICTURES)}")
+    note = await message.answer(f"\U0001f5bc Rasmlar tayyorlanmoqda: 0/{len(todo)}")
     ok, bad = 0, []
-    for i, pic in enumerate(PICTURES, 1):
+    for i, pic in enumerate(todo, 1):
         path, err = await ensure_picture_file(pic)
         if path is None:
             bad.append(f"{pic['id']}: {err[:160]}")
         else:
             ok += 1
         try:
-            await note.edit_text(f"\U0001f5bc Rasmlar tayyorlanmoqda: {i}/{len(PICTURES)}")
+            await note.edit_text(f"\U0001f5bc Rasmlar tayyorlanmoqda: {i}/{len(todo)}")
         except Exception:  # noqa: BLE001
             pass
-    text = f"\U0001f5bc Tayyor: <b>{ok}/{len(PICTURES)}</b>"
+    text = f"\U0001f5bc Tayyor: <b>{ok}/{len(todo)}</b>"
     if bad:
         text += "\n\n\u274c Yaratilmadi:\n" + "\n".join(esc(b) for b in bad[:3])
         text += "\n\nEhtimol, rasm modeli sizning kalitingizda yoqilmagan (pullik tarif kerak bo'lishi mumkin)."
@@ -1246,8 +1297,9 @@ async def ask_question(chat_id: int, state: FSMContext, part: str, queue: list[s
     lang = lang_of(chat_id)
     prev = (await state.get_data()).get("results", [])
 
-    if part == "p12" and PICTURES:
-        pic = random.choice(PICTURES)
+    pool = pictures_for(lang)
+    if part == "p12" and pool:
+        pic = random.choice(pool)
         qs = (pic.get("q") or {}).get(lang) or (pic.get("q") or {}).get("en") or []
         shown = await send_picture(chat_id, pic)
         header = f"<b>{PART_NAMES['p12']}</b> ({LANGS[lang]['label']})\n\n"
@@ -1288,7 +1340,7 @@ async def pick_part(cb: types.CallbackQuery, state: FSMContext):
 
 
 async def start_speaking_mock(chat_id: int, state: FSMContext):
-    queue = (["p12"] if PICTURES else []) + ["p2", "p3"]
+    queue = (["p12"] if pictures_for(lang_of(chat_id)) else []) + ["p2", "p3"]
     await ask_question(chat_id, state, "p1", queue)
 
 
@@ -1646,7 +1698,7 @@ def build_mock_plan(lang: str) -> list:
     sp = c.get("speaking", {})
     if sp.get("p1"):
         plan.append(("speaking", "p1", 90))
-    if PICTURES:
+    if pictures_for(lang):
         plan.append(("speaking", "p12", 150))
     if sp.get("p2"):
         plan.append(("speaking", "p2", 240))
@@ -2027,9 +2079,10 @@ async def h_content(request):
     lang = _lang_arg(request, uid)
     c = CONTENT.get(lang, {})
     pics = []
-    for pic in PICTURES:
+    for pic in pictures_for(lang):
         qs = (pic.get("q") or {}).get(lang) or (pic.get("q") or {}).get("en") or []
-        pics.append({"id": pic["id"], "desc": (pic.get("desc") or {}).get(lang) or (pic.get("desc") or {}).get("en") or "", "q": qs})
+        pics.append({"id": pic["id"], "n": len(pic.get("data") or []) or 1, "q": qs,
+                     "desc": (pic.get("desc") or {}).get(lang) or (pic.get("desc") or {}).get("en") or ""})
     return {
         "lang": lang,
         "speaking": {k: c.get("speaking", {}).get(k, []) for k in ("p1", "p2", "p3")},
@@ -2071,6 +2124,12 @@ async def h_picture(request):
     pic = next((p for p in PICTURES if p["id"] == request.query.get("id")), None)
     if not pic:
         raise ApiError(404, "Topilmadi")
+    if pic.get("data"):
+        paths = book_pic_paths(pic)
+        try:
+            return web.FileResponse(paths[int(request.query.get("n", 0))])
+        except (ValueError, IndexError):
+            raise ApiError(404, "Topilmadi")
     path, err = await ensure_picture_file(pic)
     if path is None:
         raise ApiError(503, "Rasm yaratib bo'lmadi: " + err[:150], "nopic")
