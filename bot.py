@@ -1,6 +1,8 @@
 import asyncio
 import base64
+import csv
 import hashlib
+import hmac
 import html
 import io
 import itertools
@@ -10,9 +12,12 @@ import os
 import random
 import secrets
 import sqlite3
+import struct
 import time
+import zlib
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import parse_qsl
 
 from aiogram import BaseMiddleware, Bot, Dispatcher, F, types
 from aiohttp import web
@@ -32,6 +37,7 @@ from aiogram.types import (
     InputMediaPhoto,
     KeyboardButton,
     ReplyKeyboardMarkup,
+    WebAppInfo,
 )
 from google import genai
 from google.genai import types as gtypes
@@ -268,6 +274,21 @@ CREATE TABLE IF NOT EXISTS usage(
 );
 CREATE TABLE IF NOT EXISTS pictures(pid TEXT PRIMARY KEY, file_id TEXT);
 CREATE TABLE IF NOT EXISTS web_sessions(token TEXT PRIMARY KEY, chat_id INTEGER, created INTEGER);
+CREATE TABLE IF NOT EXISTS mistakes(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER, lang TEXT, kind TEXT, type TEXT, said TEXT,
+    correct TEXT, why TEXT, ts INTEGER, box INTEGER DEFAULT 0, due INTEGER DEFAULT 0, UNIQUE(chat_id, said, correct)
+);
+CREATE TABLE IF NOT EXISTS vocab_progress(
+    chat_id INTEGER, lang TEXT, wid TEXT, box INTEGER DEFAULT 0, due INTEGER DEFAULT 0, PRIMARY KEY(chat_id, lang, wid)
+);
+CREATE TABLE IF NOT EXISTS groups(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, owner INTEGER, code TEXT UNIQUE, created INTEGER
+);
+CREATE TABLE IF NOT EXISTS group_members(group_id INTEGER, chat_id INTEGER, joined INTEGER, PRIMARY KEY(group_id, chat_id));
+CREATE TABLE IF NOT EXISTS assignments(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, group_id INTEGER, kind TEXT, part TEXT, lang TEXT, title TEXT,
+    payload TEXT, deadline INTEGER, created INTEGER
+);
 CREATE INDEX IF NOT EXISTS idx_results_ts ON results(ts);
 CREATE INDEX IF NOT EXISTS idx_results_user ON results(chat_id, ts);
 """)
@@ -277,6 +298,17 @@ if "remind" not in _cols:
     db.execute("ALTER TABLE users ADD COLUMN remind INTEGER DEFAULT 1")
 if "last_remind" not in _cols:
     db.execute("ALTER TABLE users ADD COLUMN last_remind TEXT")
+
+
+def _ensure_cols(table: str, cols: dict) -> None:
+    have = {r["name"] for r in db.execute(f"PRAGMA table_info({table})")}
+    for name, ddl in cols.items():
+        if name not in have:
+            db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}")
+
+
+_ensure_cols("results", {"crit": "TEXT", "qkey": "TEXT", "vote": "INTEGER", "assign_id": "INTEGER"})
+_ensure_cols("users", {"ref_by": "INTEGER", "bonus": "INTEGER DEFAULT 0", "role": "TEXT", "week_sent": "TEXT"})
 db.commit()
 
 _NAMES: dict[int, str] = {}
@@ -322,12 +354,15 @@ def db_set_lang(uid: int, lang: str):
     db.commit()
 
 
-def db_add_result(uid: int, kind: str, part: str, lang: str, pct: float, raw: str):
-    db.execute(
-        "INSERT INTO results(chat_id, kind, part, lang, pct, raw, ts) VALUES(?,?,?,?,?,?,?)",
-        (uid, kind, part, lang, float(pct), raw, int(time.time())),
+def db_add_result(uid: int, kind: str, part: str, lang: str, pct: float, raw: str, crit=None, assign_id=None) -> int:
+    """Natijani saqlaydi va uning id sini qaytaradi. crit: mezonlar (dict), assign_id: guruh vazifasi."""
+    cur = db.execute(
+        "INSERT INTO results(chat_id, kind, part, lang, pct, raw, ts, crit, assign_id) VALUES(?,?,?,?,?,?,?,?,?)",
+        (uid, kind, part, lang, float(pct), raw, int(time.time()),
+         json.dumps(crit, ensure_ascii=False) if crit else None, assign_id),
     )
     db.commit()
+    return cur.lastrowid
 
 
 def db_toggle_anon(uid: int) -> bool:
@@ -412,7 +447,14 @@ def usage_used(uid: int) -> int:
     return row["n"] if row else 0
 
 
+def bonus_of(uid: int) -> int:
+    row = db.execute("SELECT bonus FROM users WHERE chat_id=?", (uid,)).fetchone()
+    return int(row["bonus"] or 0) if row else 0
+
+
 def usage_add(uid: int):
+    if usage_used(uid) >= DAILY_LIMIT and bonus_of(uid) > 0:  # kunlik limit tugagan: bonusdan sarflanadi
+        db.execute("UPDATE users SET bonus = bonus - 1 WHERE chat_id=?", (uid,))
     db.execute(
         "INSERT INTO usage(chat_id, day, n) VALUES(?,?,1) "
         "ON CONFLICT(chat_id, day) DO UPDATE SET n = n + 1",
@@ -425,7 +467,7 @@ def usage_left(uid: int):
     """Bugun qolgan tahlillar soni; None = cheksiz (admin)."""
     if uid in ADMIN_IDS:
         return None
-    return max(0, DAILY_LIMIT - usage_used(uid))
+    return max(0, DAILY_LIMIT - usage_used(uid)) + bonus_of(uid)
 
 
 def limit_text() -> str:
@@ -567,11 +609,14 @@ def footer(uid: int) -> str:
     if streak:
         parts.append(f"\U0001f525 Streak: {streak} kun")
     if left is not None:
-        parts.append(f"\U0001f9ee Bugun qolgan tahlil: {left}/{DAILY_LIMIT}")
+        b = bonus_of(uid)
+        parts.append(f"\U0001f9ee Bugun qolgan tahlil: {left}" + (f" (bonus: {b})" if b else f"/{DAILY_LIMIT}"))
     return " \u00b7 ".join(parts)
 
 
 async def send_long(chat_id: int, text: str, **kw):
+    markup = kw.pop("reply_markup", None)  # tugmalar faqat oxirgi bo'lak tagida turadi
+    last = None
     while text:
         if len(text) <= 4000:
             chunk, text = text, ""
@@ -579,7 +624,8 @@ async def send_long(chat_id: int, text: str, **kw):
             cut = text.rfind("\n", 0, 4000)
             cut = cut if cut > 0 else 4000
             chunk, text = text[:cut], text[cut:].lstrip("\n")
-        await bot.send_message(chat_id, chunk, **kw)
+        last = await bot.send_message(chat_id, chunk, **({**kw, "reply_markup": markup} if (markup and not text) else kw))
+    return last
 
 
 def make_ctx(chat_id: int) -> FSMContext:
@@ -590,6 +636,7 @@ def make_ctx(chat_id: int) -> FSMContext:
 async def reset(state: FSMContext, chat_id: int):
     """Yangi mashq boshlashdan oldin: mock imtihonni to'xtatib, holatni tozalaydi."""
     abort_mock(chat_id)
+    cancel_prep(chat_id)
     await state.clear()
 
 
@@ -613,17 +660,27 @@ BTN_REMIND = "\U0001f514 Eslatma"
 BTN_LANG = "\U0001f310 Til"
 BTN_BACK = "\u2b05\ufe0f Asosiy menyu"
 BTN_SPMOCK = "\U0001f4dd Speaking mock"
+BTN_MIST = "\U0001f4d2 Xatolarim"
+BTN_VOCAB = "\U0001f4da Lug'at"
+BTN_TASKS = "\U0001f4cb Vazifalarim"
+BTN_INVITE = "\U0001f381 Do'st taklif qilish"
+BTN_SITE = "\U0001f310 Sayt (Mini App)"
 SP_BUTTONS = {"\U0001f3a4 Speaking 1.1": "p1", "\U0001f5bc Speaking 1.2 (rasm)": "p12", "\U0001f3a4 Part 2": "p2", "\U0001f3a4 Part 3": "p3"}
 WR_BUTTONS = {v[0]: k for k, v in WR_INFO.items()}
 MENU_TEXTS = {
     BTN_SPEAK, BTN_WRITE, BTN_READ, BTN_LISTEN, BTN_FULL, BTN_STATS, BTN_TOP,
-    BTN_REMIND, BTN_LANG, BTN_BACK, BTN_SPMOCK, *SP_BUTTONS, *WR_BUTTONS,
+    BTN_REMIND, BTN_LANG, BTN_BACK, BTN_SPMOCK, BTN_MIST, BTN_VOCAB, BTN_TASKS, BTN_INVITE,
+    *SP_BUTTONS, *WR_BUTTONS,
 }
 
 
 def _reply_kb(rows: list, placeholder: str) -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
-        keyboard=[[KeyboardButton(text=t) for t in row] for row in rows],
+        keyboard=[
+            [KeyboardButton(text=t[0], web_app=WebAppInfo(url=t[1])) if isinstance(t, tuple) else KeyboardButton(text=t)
+             for t in row]
+            for row in rows
+        ],
         resize_keyboard=True,
         is_persistent=True,
         input_field_placeholder=placeholder,
@@ -632,13 +689,18 @@ def _reply_kb(rows: list, placeholder: str) -> ReplyKeyboardMarkup:
 
 def menu_kb() -> ReplyKeyboardMarkup:
     """Asosiy menyu: ekranning pastida doimiy turadi."""
-    return _reply_kb([
+    rows = [
         [BTN_SPEAK, BTN_WRITE],
         [BTN_READ, BTN_LISTEN],
         [BTN_FULL],
-        [BTN_STATS, BTN_TOP],
+        [BTN_MIST, BTN_VOCAB],
+        [BTN_TASKS, BTN_STATS],
+        [BTN_TOP, BTN_INVITE],
         [BTN_REMIND, BTN_LANG],
-    ], "Bo'limni tanlang")
+    ]
+    if SITE_URL:  # Telegram ichida ochiladigan sayt (Mini App)
+        rows.append([(BTN_SITE, SITE_URL)])
+    return _reply_kb(rows, "Bo'limni tanlang")
 
 
 def speaking_kb() -> ReplyKeyboardMarkup:
@@ -755,14 +817,17 @@ def format_extras(ex: dict, model_key: str) -> str:
     return "\n\n".join(parts)
 
 
-async def send_extras(chat_id: int, awaitable, model_key: str):
-    """Ikkinchi qismni kutib, alohida xabar qilib yuboradi (xato bo'lsa, asosiy natijaga zarar yetmaydi)."""
+async def send_extras(chat_id: int, awaitable, model_key: str, kb_fn=None):
+    """Ikkinchi qismni kutib, alohida xabar qilib yuboradi (xato bo'lsa, asosiy natijaga zarar yetmaydi).
+    kb_fn(extras|None) -> xabar tagidagi tugmalar (tinglash, qayta urinish, baho)."""
     try:
         ex = await awaitable
-        await send_long(chat_id, format_extras(ex, model_key))
+        kw = {"reply_markup": kb_fn(ex)} if kb_fn and kb_fn(ex) else {}
+        await send_long(chat_id, format_extras(ex, model_key), **kw)
     except Exception as e:  # noqa: BLE001
         log.warning("Qo'shimcha qism tayyor bo'lmadi: %s", e)
-        await bot.send_message(chat_id, "\u26a0\ufe0f To'g'rilangan variant va maslahat hozir tayyor bo'lmadi.")
+        kw = {"reply_markup": kb_fn(None)} if kb_fn and kb_fn(None) else {}
+        await bot.send_message(chat_id, "\u26a0\ufe0f To'g'rilangan variant va maslahat hozir tayyor bo'lmadi.", **kw)
 
 
 def eval_error_text(e: Exception) -> str:
@@ -773,6 +838,14 @@ def eval_error_text(e: Exception) -> str:
 
 # ======================= Rasmlar (Part 1.2) =======================
 PIC_LOCKS: dict[str, asyncio.Lock] = {}
+GEN_FAIL_UNTIL = 0.0  # rasm yaratish xizmati ishlamasa, shu vaqtgacha yaratiladigan rasmlar berilmaydi
+LAST_PIC_ERROR = ""  # oxirgi rasm xatosining sababi (admin ko'ra oladi)
+
+
+def pic_error(msg) -> None:
+    global LAST_PIC_ERROR
+    LAST_PIC_ERROR = str(msg)[:400]
+    log.warning("Rasm xatosi: %s", LAST_PIC_ERROR)
 
 
 async def gen_picture_bytes(pic: dict):
@@ -813,16 +886,25 @@ async def ensure_picture_file(pic: dict):
         if path.exists():
             return path, ""
         data, err = await gen_picture_bytes(pic)
+        global GEN_FAIL_UNTIL
         if not data:
+            GEN_FAIL_UNTIL = time.time() + 600
+            pic_error(err or "rasm yaratilmadi")
             return None, err
+        GEN_FAIL_UNTIL = 0.0
         PIC_DIR.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
         return path, ""
 
 
+def pic_available(p: dict) -> bool:
+    """Kitob rasmi, diskda tayyor rasm, yoki rasm yaratish xizmati ishlayotgan bo'lsa."""
+    return bool(p.get("data")) or (PIC_DIR / f"{p['id']}.png").exists() or time.time() >= GEN_FAIL_UNTIL
+
+
 def pictures_for(lang: str) -> list:
-    """Shu til uchun rasmli savollar (kitob rasmlari faqat o'z tili uchun)."""
-    return [p for p in PICTURES if not p.get("langs") or lang in p["langs"]]
+    """Shu til uchun ko'rsatsa bo'ladigan rasmli savollar (kitob rasmlari faqat o'z tili uchun)."""
+    return [p for p in PICTURES if (not p.get("langs") or lang in p["langs"]) and pic_available(p)]
 
 
 def book_pic_paths(pic: dict) -> list:
@@ -842,7 +924,7 @@ async def send_picture_pair(chat_id: int, pic: dict) -> bool:
     try:
         paths = book_pic_paths(pic)
     except Exception as e:  # noqa: BLE001
-        log.warning("Kitob rasmlari ochilmadi (%s): %s", pic["id"], e)
+        pic_error(f"Kitob rasmlarini diskka yozib bo'lmadi ({PIC_DIR}): {e}")
         return False
     keys = [f"{pic['id']}#{i}" for i in range(len(paths))]
     for use_cache in (True, False):
@@ -853,7 +935,7 @@ async def send_picture_pair(chat_id: int, pic: dict) -> bool:
         try:
             msgs = await bot.send_media_group(chat_id, media)
         except Exception as e:  # noqa: BLE001
-            log.warning("Rasmlar albomi yuborilmadi (%s, kesh=%s): %s", pic["id"], use_cache, e)
+            pic_error(f"Rasmlar albomi yuborilmadi ({pic['id']}, kesh={use_cache}): {e}")
             continue
         for k, m in zip(keys, msgs):
             if m.photo and not pic_file_id(k):
@@ -879,14 +961,14 @@ async def send_picture(chat_id: int, pic: dict) -> bool:
             log.warning("file_id ishlamadi, qayta yuboramiz: %s", e)
     path, err = await ensure_picture_file(pic)
     if path is None:
-        log.warning("Rasm olinmadi (%s): %s", pic["id"], err)
+        pic_error(f"Rasm olinmadi ({pic['id']}): {err}")
         return False
     try:
         msg = await bot.send_photo(chat_id, BufferedInputFile(path.read_bytes(), filename=path.name))
         pic_set_file_id(pic["id"], msg.photo[-1].file_id)
         return True
     except Exception as e:  # noqa: BLE001
-        log.warning("Rasm yuborilmadi (%s): %s", pic["id"], e)
+        pic_error(f"Rasm yuborilmadi ({pic['id']}): {e}")
         return False
 
 
@@ -906,6 +988,14 @@ async def start(message: types.Message, state: FSMContext, command: CommandObjec
             await message.answer("\u26a0\ufe0f Kirish havolasi eskirgan. Saytda \u00abTelegram orqali kirish\u00bb ni qaytadan bosing.")
         return
     await reset(state, message.chat.id)
+    if args.startswith("g_"):  # o'qituvchi guruhiga qo'shilish havolasi
+        await join_group(message, args[2:])
+        return
+    if args.startswith("ref_"):  # do'st taklifi
+        try:
+            await handle_referral(message, int(args[4:]))
+        except ValueError:
+            pass
     site = f"\n\n\U0001f310 Veb-sayt: {SITE_URL}" if SITE_URL else ""
     await message.answer(
         "Salom! Men CEFR mock botiman \U0001f399\U0001f4d6\U0001f3a7\u270d\ufe0f\n\n"
@@ -966,7 +1056,7 @@ def format_stats(uid: int) -> str:
         lines.append("Oxirgi 7 kunda mashq qilmagansiz.")
     if len(last) > 1:
         lines.append("Oxirgi natijalar: " + " \u2192 ".join(f"{p:.0f}" for p in last))
-    return "\n".join(lines)
+    return "\n".join(lines) + crit_trend_text(uid)
 
 
 def format_top(uid: int) -> str:
@@ -1126,6 +1216,10 @@ async def admin_cmd(message: types.Message):
     ai_today = q("SELECT COALESCE(SUM(n), 0) FROM usage WHERE day = ?", today_str())
     gen_total = len([p for p in PICTURES if not p.get("data")])
     pics_ready = len(list(PIC_DIR.glob("*.png"))) if PIC_DIR.exists() else 0
+    fb_up = q("SELECT COUNT(*) FROM results WHERE vote = 1")
+    fb_down = q("SELECT COUNT(*) FROM results WHERE vote = 0")
+    n_groups = q("SELECT COUNT(*) FROM groups")
+    n_teachers = q("SELECT COUNT(*) FROM users WHERE role = 'teacher'")
     await message.answer(
         "\U0001f6e0 <b>Admin statistika</b>\n\n"
         f"Foydalanuvchilar: <b>{total}</b> (bugun yangi: {new_today})\n"
@@ -1133,7 +1227,8 @@ async def admin_cmd(message: types.Message):
         f"Jami natijalar: <b>{results_all}</b>\n"
         f"Bugungi AI tahlillar: <b>{ai_today}</b> (limit: {DAILY_LIMIT}/kishi)\n"
         f"Tayyor rasmlar: <b>{pics_ready}/{gen_total}</b> \u00b7 kitob rasmlari: <b>{len(PICTURES) - gen_total}</b> juft\n\n"
-        "Buyruqlar: /broadcast, /genpics, /remindtest"
+        f"\U0001f44d/\U0001f44e tahlil bahosi: <b>{fb_up}</b> / <b>{fb_down}</b> \u00b7 guruhlar: <b>{n_groups}</b> \u00b7 o'qituvchilar: <b>{n_teachers}</b>\n\n"
+        "Buyruqlar: /broadcast, /genpics, /pictest, /remindtest, /addteacher"
     )
 
 
@@ -1162,6 +1257,28 @@ async def genpics_cmd(message: types.Message):
     await send_long(message.chat.id, text)
 
 
+@dp.message(Command("pictest"), F.from_user.id.in_(ADMIN_IDS))
+async def pictest_cmd(message: types.Message):
+    book = [p for p in PICTURES if p.get("data")]
+    gen = [p for p in PICTURES if not p.get("data")]
+    writable = "ha" if os.access(PIC_DIR.parent, os.W_OK) else "YO'Q"
+    ready = sum(1 for p in gen if (PIC_DIR / f"{p['id']}.png").exists())
+    lines = [
+        "\U0001f5bc <b>Rasm diagnostikasi</b>",
+        f"Papka: <code>{esc(PIC_DIR)}</code> (yozish mumkin: {writable})",
+        f"Kitob juftlari: <b>{len(book)}</b> \u00b7 AI rasmlar: <b>{ready}/{len(gen)}</b> tayyor",
+    ]
+    if book:
+        ok = await send_picture_pair(message.chat.id, book[0])
+        lines.append("Kitob jufti yuborildi: \u2705" if ok else f"Kitob jufti: \u274c {esc(LAST_PIC_ERROR)}")
+    else:
+        lines.append("Kitob juftlari yo'q: content_book.json yuklanmagan yoki o'qilmagan.")
+    if gen:
+        path, err = await ensure_picture_file(gen[0])
+        lines.append("AI rasm yaratish: \u2705 ishlayapti" if path else f"AI rasm yaratish: \u274c {esc((err or LAST_PIC_ERROR)[:300])}")
+    await send_long(message.chat.id, "\n".join(lines))
+
+
 @dp.message(Command("remindtest"), F.from_user.id.in_(ADMIN_IDS))
 async def remindtest_cmd(message: types.Message):
     await message.answer(reminder_text(message.chat.id), reply_markup=reminder_kb())
@@ -1171,9 +1288,12 @@ async def remindtest_cmd(message: types.Message):
 def reminder_text(uid: int) -> str:
     streak, _ = db_streak(uid)
     if streak:
-        return (f"\U0001f514 Bugun hali mashq qilmadingiz!\n\U0001f525 Streakingiz: <b>{streak} kun</b>. "
+        text = (f"\U0001f514 Bugun hali mashq qilmadingiz!\n\U0001f525 Streakingiz: <b>{streak} kun</b>. "
                 "Uzilib qolmasin, bitta qisqa mashq yetarli.")
-    return "\U0001f514 Bugun hali mashq qilmadingiz. Bitta qisqa mashq bilan boshlaymiz! \U0001f4aa"
+    else:
+        text = "\U0001f514 Bugun hali mashq qilmadingiz. Bitta qisqa mashq bilan boshlaymiz! \U0001f4aa"
+    word = daily_word_text(lang_of(uid))
+    return text + ("\n\n" + word if word else "")
 
 
 def reminder_kb() -> InlineKeyboardMarkup:
@@ -1218,6 +1338,7 @@ async def reminder_loop():
     while True:
         try:
             await reminder_tick()
+            await weekly_tick()
         except Exception as e:  # noqa: BLE001
             log.warning("Eslatma sikli xatosi: %s", e)
         await asyncio.sleep(60)
@@ -1253,7 +1374,7 @@ async def set_lang(cb: types.CallbackQuery, state: FSMContext):
 async def menu_text(message: types.Message, state: FSMContext):
     chat_id, t = message.chat.id, message.text
     # Imtihon vaqtida tasodifan bosilib ketmasligi uchun: faqat ma'lumot tugmalari ishlaydi
-    if chat_id in MOCKS and t not in (BTN_STATS, BTN_TOP, BTN_REMIND):
+    if chat_id in MOCKS and t not in (BTN_STATS, BTN_TOP, BTN_REMIND, BTN_INVITE):
         await message.answer("\U0001f3c1 Mock imtihon davom etmoqda. To'xtatish uchun /cancel yozing.")
         return
     if t == BTN_STATS:
@@ -1262,6 +1383,14 @@ async def menu_text(message: types.Message, state: FSMContext):
         await message.answer(format_top(chat_id), reply_markup=top_kb())
     elif t == BTN_REMIND:
         await message.answer(remind_text(db_toggle_remind(chat_id)))
+    elif t == BTN_MIST:
+        await message.answer(mistakes_overview(chat_id), reply_markup=mistakes_kb())
+    elif t == BTN_VOCAB:
+        await vocab_menu(chat_id)
+    elif t == BTN_TASKS:
+        await tasks_list(chat_id)
+    elif t == BTN_INVITE:
+        await message.answer(invite_text(chat_id))
     elif t == BTN_BACK:
         await reset(state, chat_id)
         await message.answer("Bo'limni tanlang:", reply_markup=menu_kb())
@@ -1293,26 +1422,73 @@ async def menu_text(message: types.Message, state: FSMContext):
 
 
 # ======================= SPEAKING =======================
-async def ask_question(chat_id: int, state: FSMContext, part: str, queue: list[str]):
-    lang = lang_of(chat_id)
+PREP: dict[int, asyncio.Task] = {}
+PREP_SECS = int(os.environ.get("PREP_SECONDS", "60"))  # Part 2: o'ylash uchun vaqt
+
+
+def cancel_prep(chat_id: int) -> None:
+    t = PREP.pop(chat_id, None)
+    if t is not None and t is not asyncio.current_task():
+        t.cancel()
+
+
+async def _prep_timer(chat_id: int, secs: int):
+    half = secs // 2
+    try:
+        await asyncio.sleep(half)
+        d = await make_ctx(chat_id).get_data()
+        if d.get("part") != "p2":
+            return
+        await bot.send_message(chat_id, f"\u23f3 {secs - half} soniya qoldi...")
+        await asyncio.sleep(secs - half)
+        d = await make_ctx(chat_id).get_data()
+        if d.get("part") == "p2":
+            await bot.send_message(chat_id, f"\U0001f399 <b>Vaqt tugadi, endi gapiring!</b> (~{PART_TIME['p2']} soniya)")
+    except asyncio.CancelledError:
+        pass
+    except Exception as e:  # noqa: BLE001
+        log.warning("Tayyorgarlik taymeri xatosi: %s", e)
+    finally:
+        if PREP.get(chat_id) is asyncio.current_task():
+            PREP.pop(chat_id, None)
+
+
+async def start_prep(chat_id: int):
+    cancel_prep(chat_id)
+    await bot.send_message(
+        chat_id,
+        f"\u23f3 <b>Tayyorgarlik: {PREP_SECS} soniya.</b> Savol ustida o'ylang, qisqa reja tuzing. "
+        "Tayyor bo'lsangiz, hoziroq ovozli javob yuborishingiz mumkin.",
+    )
+    PREP[chat_id] = asyncio.create_task(_prep_timer(chat_id, PREP_SECS))
+
+
+async def ask_question(chat_id: int, state: FSMContext, part: str, queue: list[str], reuse=None):
+    """Savol beradi. reuse: shu savolni qayta berish (qayta urinish) yoki guruh vazifasi uchun."""
+    reuse = reuse or {}
+    lang = reuse.get("lang") or lang_of(chat_id)
     prev = (await state.get_data()).get("results", [])
+    extra = dict(assign=reuse.get("assign"), prev_score=reuse.get("prev_score"))
 
     pool = pictures_for(lang)
-    if part == "p12" and pool:
-        pic = random.choice(pool)
+    if part == "p12" and (pool or reuse.get("pic")):
+        pic = next((x for x in PICTURES if x["id"] == reuse.get("pic")), None) or random.choice(pool)
         qs = (pic.get("q") or {}).get(lang) or (pic.get("q") or {}).get("en") or []
         shown = await send_picture(chat_id, pic)
         header = f"<b>{PART_NAMES['p12']}</b> ({LANGS[lang]['label']})\n\n"
         if not shown:
             desc = (pic.get("desc") or {}).get(lang) or (pic.get("desc") or {}).get("en") or ""
             header += f"\U0001f5bc <i>Rasm yuklanmadi. Rasm tavsifi: {esc(desc)}</i>\n\n"
+            if chat_id in ADMIN_IDS and LAST_PIC_ERROR:
+                header += f"\U0001f6e0 <i>Admin uchun sabab: {esc(LAST_PIC_ERROR)}</i>\n\n"
         body = "\n".join(f"{i}. {esc(q)}" for i, q in enumerate(qs, 1))
         eval_q = (
             f"Picture description task. The candidate is shown this photo: {pic['prompt']} "
             "The candidate must answer: " + " ".join(f"({i}) {q}" for i, q in enumerate(qs, 1))
         )
         await state.set_state(Exam.waiting_voice)
-        await state.update_data(part="p12", question=eval_q, queue=queue, results=prev, lang=lang)
+        await state.update_data(part="p12", question=eval_q, queue=queue, results=prev, lang=lang,
+                                qraw=None, pic=pic["id"], **extra)
         await bot.send_message(
             chat_id,
             header + body + f"\n\n\u23f1 Tavsiya: ~{PART_TIME['p12']} soniya. "
@@ -1320,16 +1496,22 @@ async def ask_question(chat_id: int, state: FSMContext, part: str, queue: list[s
         )
         return
 
-    if part == "p12":  # rasmlar yo'q bo'lsa
+    if part == "p12":  # ko'rsatsa bo'ladigan rasm yo'q bo'lsa
+        note = "\U0001f5bc Hozircha bu til uchun rasmli savollar mavjud emas (rasmlar yuklanmayapti). Oddiy savol beramiz."
+        if chat_id in ADMIN_IDS and LAST_PIC_ERROR:
+            note += f"\n\U0001f6e0 <i>Admin uchun sabab: {esc(LAST_PIC_ERROR)}</i>"
+        await bot.send_message(chat_id, note)
         part = "p1"
-    q = random.choice(CONTENT[lang]["speaking"][part])
+    q = reuse.get("qraw") if (reuse.get("qraw") and reuse.get("part") == part) else random.choice(CONTENT[lang]["speaking"][part])
     await state.set_state(Exam.waiting_voice)
-    await state.update_data(part=part, question=q, queue=queue, results=prev, lang=lang)
+    await state.update_data(part=part, question=q, queue=queue, results=prev, lang=lang, qraw=q, pic=None, **extra)
     await bot.send_message(
         chat_id,
         f"<b>{PART_NAMES[part]}</b> ({LANGS[lang]['label']})\n\n{esc(q)}\n\n"
         f"\u23f1 Tavsiya: ~{PART_TIME[part]} soniya. Javobni <b>ovozli xabar</b> qilib yuboring.",
     )
+    if part == "p2" and PREP_SECS > 0:
+        await start_prep(chat_id)
 
 
 @dp.callback_query(F.data.startswith("part:"))
@@ -1368,6 +1550,7 @@ async def got_voice(message: types.Message, state: FSMContext):
     part, question, lang = data["part"], data["question"], data.get("lang", "en")
     queue, results = data.get("queue", []), data.get("results", [])
     mock = chat_id in MOCKS
+    cancel_prep(chat_id)
 
     left = usage_left(chat_id)
     if left is not None and left <= 0:
@@ -1399,15 +1582,31 @@ async def got_voice(message: types.Message, state: FSMContext):
     score = num(ev.get("score", 0))
     results.append(score)
     sp_pct = max(0.0, min(100.0, score / 75 * 100))
+    rid = None
     try:
-        db_add_result(chat_id, "speaking", part, lang, sp_pct, f"{ev.get('score', 0)}/75")
+        rid = db_add_result(chat_id, "speaking", part, lang, sp_pct, f"{ev.get('score', 0)}/75",
+                            crit=crit_of(ev, SPEAK_KEYS), assign_id=data.get("assign"))
+        save_mistakes(chat_id, lang, "speaking", ev.get("mistakes"))
     except Exception as e:  # noqa: BLE001
         log.warning("Natijani saqlab bo'lmadi: %s", e)
+    await compare_line(chat_id, data.get("prev_score"), score)
+    await notify_assignment_done(chat_id, data.get("assign"), sp_pct)
+    retry_tok = remember(RETRY, {"kind": "speaking", "part": part, "qraw": data.get("qraw"), "pic": data.get("pic"),
+                                 "lang": lang, "score": score, "assign": data.get("assign")})
+
+    def kb_fn(ex):
+        if mock or rid is None:
+            return None
+        mt = remember(MODEL_TXT, (lang, ex["improved_answer"])) if ex and ex.get("improved_answer") else None
+        return result_kb(rid, mt, retry_tok)
+
     spoken = str(ev.get("transcript", "")).strip()
     if len(spoken.split()) >= 3:
         await send_extras(
-            chat_id, evaluate_extras(lang, "speaking", question, spoken, ev.get("mistakes")), "improved_answer"
+            chat_id, evaluate_extras(lang, "speaking", question, spoken, ev.get("mistakes")), "improved_answer", kb_fn
         )
+    elif kb_fn(None):
+        await bot.send_message(chat_id, "Yana urinib ko'rasizmi?", reply_markup=kb_fn(None))
 
     if mock:
         await state.clear()
@@ -1430,15 +1629,16 @@ async def need_voice(message: types.Message):
 
 
 # ======================= WRITING =======================
-async def start_writing(chat_id: int, state: FSMContext, wtype: str) -> bool:
-    lang = lang_of(chat_id)
+async def start_writing(chat_id: int, state: FSMContext, wtype: str, reuse=None) -> bool:
+    reuse = reuse or {}
+    lang = reuse.get("lang") or lang_of(chat_id)
     prompts = CONTENT.get(lang, {}).get("writing", {}).get(wtype, [])
-    if not prompts:
+    task = reuse.get("task") or (random.choice(prompts) if prompts else None)
+    if not task:
         return False
-    task = random.choice(prompts)
     title, words, mins = WR_INFO[wtype]
     await state.set_state(Exam.waiting_text)
-    await state.update_data(wtype=wtype, task=task, lang=lang)
+    await state.update_data(wtype=wtype, task=task, lang=lang, assign=reuse.get("assign"), prev_score=reuse.get("prev_score"))
     await bot.send_message(
         chat_id,
         f"<b>\u270d\ufe0f Writing: {title}</b> ({LANGS[lang]['label']})\n\n{esc(task)}\n\n"
@@ -1515,12 +1715,26 @@ async def got_text(message: types.Message, state: FSMContext):
     await note.delete()
     score = num(ev.get("score", 0))
     pct = max(0.0, min(100.0, score / 75 * 100))
+    rid = None
     try:
-        db_add_result(chat_id, "writing", wtype, lang, pct, f"{ev.get('score', 0)}/75")
+        rid = db_add_result(chat_id, "writing", wtype, lang, pct, f"{ev.get('score', 0)}/75",
+                            crit=crit_of(ev, WRITE_KEYS), assign_id=data.get("assign"))
+        save_mistakes(chat_id, lang, "writing", ev.get("mistakes"))
     except Exception as e:  # noqa: BLE001
         log.warning("Natijani saqlab bo'lmadi: %s", e)
     await send_long(chat_id, format_writing(ev, wc))
-    await send_extras(chat_id, extras_task, "improved_text")
+    await compare_line(chat_id, data.get("prev_score"), score)
+    await notify_assignment_done(chat_id, data.get("assign"), pct)
+    retry_tok = remember(RETRY, {"kind": "writing", "wtype": wtype, "task": task, "lang": lang, "score": score,
+                                 "assign": data.get("assign")})
+
+    def kb_fn(ex):
+        if mock or rid is None:
+            return None
+        mt = remember(MODEL_TXT, (lang, ex["improved_text"])) if ex and ex.get("improved_text") else None
+        return result_kb(rid, mt, retry_tok)
+
+    await send_extras(chat_id, extras_task, "improved_text", kb_fn)
 
     await state.clear()
     if mock:
@@ -1575,8 +1789,8 @@ async def send_listening_audio(chat_id: int, lang: str, idx: int, item: dict):
     AUDIO_CACHE[key] = msg.audio.file_id
 
 
-async def start_quiz(chat_id: int, state: FSMContext, kind: str, idx: int) -> bool:
-    lang = lang_of(chat_id)
+async def start_quiz(chat_id: int, state: FSMContext, kind: str, idx: int, lang=None, assign=None) -> bool:
+    lang = lang or lang_of(chat_id)
     item = CONTENT[lang][kind][idx]
     if kind == "reading":
         await send_long(chat_id, f"<b>{esc(item['title'])}</b>\n\n{esc(item['text'])}")
@@ -1590,7 +1804,7 @@ async def start_quiz(chat_id: int, state: FSMContext, kind: str, idx: int) -> bo
         await note.delete()
         await bot.send_message(chat_id, "Audioni tinglang (qayta tinglash mumkin), so'ng savollarga javob bering.")
     await state.set_state(Exam.quiz)
-    await state.update_data(lang=lang, kind=kind, idx=idx, qi=0, score=0)
+    await state.update_data(lang=lang, kind=kind, idx=idx, qi=0, score=0, assign=assign)
     await send_question(chat_id, state)
     return True
 
@@ -1656,9 +1870,10 @@ async def on_answer(cb: types.CallbackQuery, state: FSMContext):
     total = len(item["questions"])
     pct = round(100 * score / total)
     try:
-        db_add_result(chat_id, d["kind"], "", d["lang"], pct, f"{score}/{total}")
+        db_add_result(chat_id, d["kind"], "", d["lang"], pct, f"{score}/{total}", assign_id=d.get("assign"))
     except Exception as e:  # noqa: BLE001
         log.warning("Natijani saqlab bo'lmadi: %s", e)
+    await notify_assignment_done(chat_id, d.get("assign"), pct)
 
     if chat_id in MOCKS:
         await state.clear()
@@ -1910,6 +2125,1014 @@ async def fallback(message: types.Message):
 
 
 
+# ======================= Natija kartasi (rasm) \u2014 kutubxonasiz PNG =======================
+_FONT = {
+    "0": ".###./#...#/#..##/#.#.#/##..#/#...#/.###.", "1": "..#../.##../..#../..#../..#../..#../.###.",
+    "2": ".###./#...#/....#/...#./..#../.#.../#####", "3": "#####/...#./..#../...#./....#/#...#/.###.",
+    "4": "...#./..##./.#.#./#..#./#####/...#./...#.", "5": "#####/#..../####./....#/....#/#...#/.###.",
+    "6": "..##./.#.../#..../####./#...#/#...#/.###.", "7": "#####/....#/...#./..#../.#.../.#.../.#...",
+    "8": ".###./#...#/#...#/.###./#...#/#...#/.###.", "9": ".###./#...#/#...#/.####/....#/...#./.##..",
+    "A": ".###./#...#/#...#/#####/#...#/#...#/#...#", "B": "####./#...#/#...#/####./#...#/#...#/####.",
+    "C": ".###./#...#/#..../#..../#..../#...#/.###.", "D": "####./#...#/#...#/#...#/#...#/#...#/####.",
+    "E": "#####/#..../#..../####./#..../#..../#####", "F": "#####/#..../#..../####./#..../#..../#....",
+    "G": ".###./#...#/#..../#.###/#...#/#...#/.###.", "H": "#...#/#...#/#...#/#####/#...#/#...#/#...#",
+    "I": ".###./..#../..#../..#../..#../..#../.###.", "J": "..###/...#./...#./...#./...#./#..#./.##..",
+    "K": "#...#/#..#./#.#../##.../#.#../#..#./#...#", "L": "#..../#..../#..../#..../#..../#..../#####",
+    "M": "#...#/##.##/#.#.#/#.#.#/#...#/#...#/#...#", "N": "#...#/##..#/#.#.#/#..##/#...#/#...#/#...#",
+    "O": ".###./#...#/#...#/#...#/#...#/#...#/.###.", "P": "####./#...#/#...#/####./#..../#..../#....",
+    "Q": ".###./#...#/#...#/#...#/#.#.#/#..#./.##.#", "R": "####./#...#/#...#/####./#.#../#..#./#...#",
+    "S": ".####/#..../#..../.###./....#/....#/####.", "T": "#####/..#../..#../..#../..#../..#../..#..",
+    "U": "#...#/#...#/#...#/#...#/#...#/#...#/.###.", "V": "#...#/#...#/#...#/#...#/#...#/.#.#./..#..",
+    "W": "#...#/#...#/#...#/#.#.#/#.#.#/##.##/#...#", "X": "#...#/#...#/.#.#./..#../.#.#./#...#/#...#",
+    "Y": "#...#/#...#/.#.#./..#../..#../..#../..#..", "Z": "#####/....#/...#./..#../.#.../#..../#####",
+    " ": ".../.../.../.../.../.../...", "/": "....#/...#./...#./..#../.#.../.#.../#....",
+    ".": "...../...../...../...../...../.##../.##..", ":": "...../..#../..#../...../..#../..#../.....",
+    "-": "...../...../...../#####/...../...../.....", "%": "##..#/##..#/...#./..#../.#.../#..##/#..##",
+    "+": "...../..#../..#../#####/..#../..#../.....", "(": "...#./..#../.#.../.#.../.#.../..#../...#.",
+    ")": ".#.../..#../...#./...#./...#./..#../.#...", "'": "..#../..#../.#.../...../...../...../.....",
+    "@": ".###./#...#/#.###/#.#.#/#.###/#..../.###.", "_": "...../...../...../...../...../...../#####",
+    ",": "...../...../...../...../..##./...#./..#..", "?": ".###./#...#/....#/...#./..#../...../..#..",
+}
+_FONT["."] = "...../...../...../...../...../.##../.##.."
+_FONT[" "] = ".....|.....|.....|.....|.....|.....|.....".replace("|", "/")
+_GLYPH = {ch: [row.ljust(5, ".")[:5] for row in spec.split("/")] for ch, spec in _FONT.items()}
+
+
+class _Canvas:
+    def __init__(self, w: int, h: int, bg):
+        self.w, self.h = w, h
+        self.buf = bytearray(bytes(bg) * (w * h))
+
+    def rect(self, x: int, y: int, w: int, h: int, col):
+        x0, x1 = max(0, x), min(self.w, x + w)
+        if x1 <= x0:
+            return
+        row = bytes(col) * (x1 - x0)
+        for yy in range(max(0, y), min(self.h, y + h)):
+            i = (yy * self.w + x0) * 3
+            self.buf[i:i + len(row)] = row
+
+    def text(self, x: int, y: int, s: str, scale: int, col) -> int:
+        for ch in s.upper():
+            g = _GLYPH.get(ch) or _GLYPH["?"]
+            for ry, line in enumerate(g):
+                for rx, c in enumerate(line):
+                    if c == "#":
+                        self.rect(x + rx * scale, y + ry * scale, scale, scale, col)
+            x += 6 * scale
+        return x
+
+    def png(self) -> bytes:
+        stride = self.w * 3
+        raw = b"".join(b"\x00" + bytes(self.buf[i:i + stride]) for i in range(0, len(self.buf), stride))
+
+        def chunk(t: bytes, d: bytes) -> bytes:
+            return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)
+
+        return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", self.w, self.h, 8, 2, 0, 0, 0))
+                + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b""))
+
+
+def render_card(score: int, crit: dict, handle: str) -> bytes:
+    """Natija kartasi: ball, daraja, mezonlar. Faqat lotin harflari (o'rnatilgan shrift), shuning uchun ismni yozmaymiz."""
+    green, ink, mut, line = (14, 124, 102), (20, 34, 31), (85, 101, 95), (221, 227, 222)
+    c = _Canvas(960, 540, green)
+    c.rect(36, 36, 888, 468, (246, 247, 244))
+    c.text(70, 64, "CEFR MOCK", 4, green)
+    c.text(70, 112, f"{int(score)}/75", 15, ink)
+    sc = num(score)
+    label = "C1" if sc >= 65 else "B2" if sc >= 51 else "B1" if sc >= 38 else "B1 DAN QUYI"
+    c.text(70, 232, label, 6, green)
+    names = {"fluency": "FLUENCY", "vocabulary": "VOCABULARY", "grammar": "GRAMMAR", "pronunciation": "PRONUNCIATION",
+             "task": "TASK", "coherence": "COHERENCE"}
+    y = 308
+    for k, v in list(crit.items())[:5]:
+        v = max(0, min(75, int(num(v))))
+        c.text(70, y, names.get(k, k.upper()), 2, mut)
+        c.rect(300, y + 1, 520, 14, line)
+        c.rect(300, y + 1, int(520 * v / 75), 14, green)
+        c.text(836, y, str(v), 2, ink)
+        y += 28
+    c.text(70, 470, ("@" + handle) if handle else "CEFR MOCK BOT", 3, mut)
+    return c.png()
+
+
+
+# ======================= YANGI IMKONIYATLAR =======================
+SPEAK_KEYS = ("fluency", "vocabulary", "grammar", "pronunciation", "task")
+WRITE_KEYS = ("task", "coherence", "vocabulary", "grammar")
+RETRY: dict[str, dict] = {}  # qayta urinish tugmalari uchun savol ma'lumotlari
+MODEL_TXT: dict[str, tuple] = {}  # namunaviy javobni eshitish uchun (til, matn)
+
+
+def crit_of(ev: dict, keys) -> dict:
+    return {k: int(num(ev[k])) for k in keys if k in ev}
+
+
+def remember(store: dict, value) -> str:
+    tok = secrets.token_urlsafe(6)
+    store[tok] = value
+    while len(store) > 300:  # xotira to'lib ketmasligi uchun eskilari o'chadi
+        store.pop(next(iter(store)))
+    return tok
+
+
+def result_kb(rid: int, model_tok=None, retry_tok=None) -> InlineKeyboardMarkup:
+    b = InlineKeyboardButton
+    rows = []
+    if model_tok:
+        rows.append([b(text="\U0001f50a Namunaviy javobni eshitish", callback_data=f"tts:{model_tok}")])
+    second = []
+    if retry_tok:
+        second.append(b(text="\U0001f501 Qayta urinish", callback_data=f"retry:{retry_tok}"))
+    second.append(b(text="\U0001f4e4 Natija kartasi", callback_data=f"card:{rid}"))
+    rows.append(second)
+    rows.append([b(text="\U0001f44d Foydali", callback_data=f"fb:{rid}:1"), b(text="\U0001f44e Foydasiz", callback_data=f"fb:{rid}:0")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def compare_line(chat_id: int, prev, score):
+    if prev is None:
+        return
+    d = round(num(score) - num(prev))
+    sign = "+" if d >= 0 else ""
+    await bot.send_message(
+        chat_id, f"\U0001f4c8 Avvalgi natija: <b>{round(num(prev))}</b> \u2192 hozir: <b>{round(num(score))}</b> ({sign}{d})"
+    )
+
+
+@dp.callback_query(F.data.startswith("tts:"))
+async def tts_cb(cb: types.CallbackQuery):
+    v = MODEL_TXT.get(cb.data[4:])
+    if not v:
+        await cb.answer("Bu tugma eskirgan.", show_alert=True)
+        return
+    await cb.answer("\U0001f50a Tayyorlanmoqda...")
+    lang, text = v
+    try:
+        data = await asyncio.to_thread(_tts_bytes, text[:1500], LANGS[lang]["tts"])
+        await bot.send_audio(cb.message.chat.id, BufferedInputFile(data, filename="model.mp3"), title="Namunaviy javob")
+    except Exception as e:  # noqa: BLE001
+        await bot.send_message(cb.message.chat.id, f"\u274c Audio tayyorlab bo'lmadi: {esc(e)}")
+
+
+@dp.callback_query(F.data.startswith("retry:"))
+async def retry_cb(cb: types.CallbackQuery, state: FSMContext):
+    await cb.answer()
+    chat_id = cb.message.chat.id
+    info = RETRY.get(cb.data[6:])
+    if not info:
+        await cb.message.answer("Bu tugma eskirgan. Menyudan mashqni qaytadan tanlang.")
+        return
+    if chat_id in MOCKS:
+        await cb.message.answer("\U0001f3c1 Mock imtihon davom etmoqda. To'xtatish uchun /cancel yozing.")
+        return
+    await reset(state, chat_id)
+    reuse = {**info, "prev_score": info.get("score")}
+    if info["kind"] == "speaking":
+        await ask_question(chat_id, state, info["part"], [], reuse=reuse)
+    else:
+        await start_writing(chat_id, state, info["wtype"], reuse=reuse)
+
+
+@dp.callback_query(F.data.startswith("fb:"))
+async def fb_cb(cb: types.CallbackQuery):
+    try:
+        _, rid, vote = cb.data.split(":")
+        db.execute("UPDATE results SET vote=? WHERE id=? AND chat_id=?", (int(vote), int(rid), cb.message.chat.id))
+        db.commit()
+    except Exception as e:  # noqa: BLE001
+        log.warning("Baho saqlanmadi: %s", e)
+    await cb.answer("Rahmat! Fikringiz saqlandi." if cb.data.endswith(":1") else "Rahmat! Tahlilni yaxshilaymiz.")
+
+
+@dp.callback_query(F.data.startswith("card:"))
+async def card_cb(cb: types.CallbackQuery):
+    chat_id = cb.message.chat.id
+    row = db.execute("SELECT kind, pct, crit FROM results WHERE id=? AND chat_id=?", (int(cb.data[5:]), chat_id)).fetchone()
+    if not row or row["kind"] not in ("speaking", "writing"):
+        await cb.answer("Natija topilmadi.", show_alert=True)
+        return
+    await cb.answer("\U0001f4e4 Karta tayyorlanmoqda...")
+    try:
+        crit = json.loads(row["crit"]) if row["crit"] else {}
+        score = round(num(row["pct"]) / 100 * 75)
+        png = await asyncio.to_thread(render_card, score, crit, BOT_USERNAME)
+        await bot.send_photo(
+            chat_id, BufferedInputFile(png, filename="natija.png"),
+            caption=f"\U0001f4ca Mening natijam: <b>{score}/75</b> \u2014 {esc(level_label(score))}\n"
+                    + (f"Siz ham sinab ko'ring: https://t.me/{BOT_USERNAME}" if BOT_USERNAME else ""),
+        )
+    except Exception as e:  # noqa: BLE001
+        await bot.send_message(chat_id, f"\u274c Kartani tayyorlab bo'lmadi: {esc(e)}")
+
+
+async def notify_assignment_done(uid: int, aid, pct):
+    """Guruh vazifasi topshirilganda o'qituvchiga xabar beradi."""
+    if not aid:
+        return
+    row = db.execute(
+        "SELECT a.title, g.owner, g.name FROM assignments a JOIN groups g ON g.id = a.group_id WHERE a.id=?", (aid,)
+    ).fetchone()
+    if not row:
+        return
+    who = db.execute("SELECT name FROM users WHERE chat_id=?", (uid,)).fetchone()
+    try:
+        await bot.send_message(
+            row["owner"],
+            f"\u2705 <b>{esc(who['name'] if who else uid)}</b> vazifani topshirdi: {esc(row['title'])} \u2014 "
+            f"<b>{num(pct):.0f}%</b> (guruh: {esc(row['name'])})",
+        )
+    except Exception as e:  # noqa: BLE001
+        log.warning("O'qituvchiga xabar bormadi: %s", e)
+
+
+# ----------------------------------------------------------------- Xatolar daftari
+MQ_DAYS = [0, 1, 3, 7, 14, 30]  # quti raqamiga qarab qayta so'rash oralig'i (kun)
+MQ: dict[int, dict] = {}
+
+
+def save_mistakes(uid: int, lang: str, kind: str, ms) -> None:
+    now = int(time.time())
+    for m in dicts(ms)[:8]:
+        said, correct = str(m.get("said") or "").strip()[:200], str(m.get("correct") or "").strip()[:200]
+        if not said or not correct or said == correct:
+            continue
+        db.execute(
+            "INSERT OR IGNORE INTO mistakes(chat_id, lang, kind, type, said, correct, why, ts, box, due) "
+            "VALUES(?,?,?,?,?,?,?,?,0,0)",
+            (uid, lang, kind, str(m.get("type") or "")[:20].lower(), said, correct, str(m.get("why") or "")[:400], now),
+        )
+    db.commit()
+
+
+def mistakes_overview(uid: int) -> str:
+    lang = lang_of(uid)
+    total = db.execute("SELECT COUNT(*) AS n FROM mistakes WHERE chat_id=? AND lang=?", (uid, lang)).fetchone()["n"]
+    if not total:
+        return "\U0001f4d2 <b>Xatolarim</b>\n\nHali xato saqlanmagan. Speaking yoki Writing bajaring, tahlildagi xatolar shu yerga yig'iladi."
+    due = db.execute("SELECT COUNT(*) AS n FROM mistakes WHERE chat_id=? AND lang=? AND due<=?",
+                     (uid, lang, int(time.time()))).fetchone()["n"]
+    mastered = db.execute("SELECT COUNT(*) AS n FROM mistakes WHERE chat_id=? AND lang=? AND box>=4", (uid, lang)).fetchone()["n"]
+    types = db.execute(
+        "SELECT type, COUNT(*) AS n FROM mistakes WHERE chat_id=? AND lang=? AND type != '' GROUP BY type ORDER BY n DESC LIMIT 3",
+        (uid, lang),
+    ).fetchall()
+    lines = ["\U0001f4d2 <b>Xatolarim</b>", "", f"Jami: <b>{total}</b> \u00b7 takrorlash kerak: <b>{due}</b> \u00b7 o'zlashtirilgan: <b>{mastered}</b>"]
+    if types:
+        lines.append("Eng ko'p xato turlari: " + ", ".join(f"<b>{esc(t['type'])}</b> ({t['n']})" for t in types))
+    return "\n".join(lines)
+
+
+def mistakes_kb(has_due: bool = True) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="\U0001f9e0 Xatolar ustida mashq", callback_data="mq:go")],
+    ])
+
+
+async def mq_next(chat_id: int):
+    lang = lang_of(chat_id)
+    sess = MQ.setdefault(chat_id, {"n": 0})
+    if sess["n"] >= 10:
+        MQ.pop(chat_id, None)
+        await bot.send_message(chat_id, "\U0001f389 Bugungi mashq tugadi. Yaxshi ish!", reply_markup=menu_kb())
+        return
+    row = db.execute(
+        "SELECT * FROM mistakes WHERE chat_id=? AND lang=? AND due<=? ORDER BY box, id LIMIT 1",
+        (chat_id, lang, int(time.time())),
+    ).fetchone()
+    if not row:
+        MQ.pop(chat_id, None)
+        await bot.send_message(chat_id, "\u2705 Hozircha takrorlash kerak xato yo'q. Yangi mashq bajaring!", reply_markup=menu_kb())
+        return
+    others = [r["correct"] for r in db.execute(
+        "SELECT correct FROM mistakes WHERE chat_id=? AND lang=? AND id != ? AND correct != ? AND correct != ? ORDER BY RANDOM() LIMIT 1",
+        (chat_id, lang, row["id"], row["correct"], row["said"]),
+    )]
+    opts = list(dict.fromkeys([row["correct"], row["said"]] + others))
+    random.shuffle(opts)
+    sess.update(mid=row["id"], opts=opts, ans=opts.index(row["correct"]))
+    rows = [[InlineKeyboardButton(text=o[:60], callback_data=f"mqa:{i}")] for i, o in enumerate(opts)]
+    await bot.send_message(
+        chat_id,
+        f"\U0001f9e0 <b>Qaysi variant to'g'ri?</b> ({sess['n'] + 1}/10)\n\nQuyidagi gapda xato bor edi. To'g'risini tanlang.\n"
+        f"\u274c ... {esc(row['said'])} ...",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+    )
+
+
+@dp.message(Command("mistakes"))
+async def mistakes_cmd(message: types.Message):
+    await message.answer(mistakes_overview(message.chat.id), reply_markup=mistakes_kb())
+
+
+@dp.callback_query(F.data == "mq:go")
+async def mq_go(cb: types.CallbackQuery):
+    await cb.answer()
+    MQ[cb.message.chat.id] = {"n": 0}
+    await mq_next(cb.message.chat.id)
+
+
+@dp.callback_query(F.data.startswith("mqa:"))
+async def mq_answer(cb: types.CallbackQuery):
+    chat_id = cb.message.chat.id
+    sess = MQ.get(chat_id)
+    if not sess or "mid" not in sess:
+        await cb.answer("Bu savol eskirgan.", show_alert=True)
+        return
+    await cb.answer()
+    row = db.execute("SELECT * FROM mistakes WHERE id=? AND chat_id=?", (sess["mid"], chat_id)).fetchone()
+    ok = int(cb.data[4:]) == sess["ans"]
+    sess.pop("mid", None)
+    if row:
+        box = min(row["box"] + 1, 5) if ok else 0
+        due = int(time.time()) + (MQ_DAYS[box] * 86400 if ok else 600)
+        db.execute("UPDATE mistakes SET box=?, due=? WHERE id=?", (box, due, row["id"]))
+        db.commit()
+    try:
+        await cb.message.edit_reply_markup(reply_markup=None)
+    except Exception:  # noqa: BLE001
+        pass
+    why = f"\n\U0001f4a1 {esc(row['why'])}" if row and row["why"] else ""
+    await bot.send_message(
+        chat_id, ("\u2705 To'g'ri!" if ok else f"\u274c Noto'g'ri. To'g'risi: <b>{esc(row['correct'])}</b>") + why
+    )
+    sess["n"] += 1
+    await mq_next(chat_id)
+
+
+# ----------------------------------------------------------------- Lug'at kartochkalari
+VOCAB: dict[str, list] = {}
+VOC: dict[int, dict] = {}
+VOC_DAYS = [0, 1, 3, 7, 14, 30]
+
+
+def _load_vocab() -> None:
+    p = Path(__file__).parent / "content_vocab.json"
+    if not p.exists():
+        return
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except Exception as e:  # noqa: BLE001
+        log.warning("content_vocab.json o'qilmadi: %s", e)
+        return
+    for lang, topics in (data.items() if isinstance(data, dict) else []):
+        clean = []
+        for t in topics if isinstance(topics, list) else []:
+            words = [w for w in (t.get("words") or []) if isinstance(w, list) and len(w) >= 2]
+            if t.get("id") and t.get("title") and words:
+                clean.append({"id": str(t["id"]), "title": str(t["title"]), "words": words})
+        VOCAB[lang] = clean
+
+
+_load_vocab()
+
+
+def vocab_get(lang: str, wid: str):
+    tid, i = wid.rsplit(":", 1)
+    topic = next((t for t in VOCAB.get(lang, []) if t["id"] == tid), None)
+    if not topic or not 0 <= int(i) < len(topic["words"]):
+        return None, None
+    return topic, topic["words"][int(i)]
+
+
+def vocab_mark(uid: int, lang: str, wid: str, known: bool) -> None:
+    row = db.execute("SELECT box FROM vocab_progress WHERE chat_id=? AND lang=? AND wid=?", (uid, lang, wid)).fetchone()
+    box = min((row["box"] if row else 0) + 1, 5) if known else 0
+    due = int(time.time()) + (VOC_DAYS[box] * 86400 if known else 600)
+    db.execute(
+        "INSERT INTO vocab_progress(chat_id, lang, wid, box, due) VALUES(?,?,?,?,?) "
+        "ON CONFLICT(chat_id, lang, wid) DO UPDATE SET box=excluded.box, due=excluded.due",
+        (uid, lang, wid, box, due),
+    )
+    db.commit()
+
+
+def vocab_due_ids(uid: int, lang: str, limit: int = 10) -> list:
+    return [r["wid"] for r in db.execute(
+        "SELECT wid FROM vocab_progress WHERE chat_id=? AND lang=? AND due<=? ORDER BY box, due LIMIT ?",
+        (uid, lang, int(time.time()), limit),
+    )]
+
+
+def daily_word(lang: str):
+    words = [(t, w) for t in VOCAB.get(lang, []) for w in t["words"]]
+    if not words:
+        return None
+    return words[(now_local().date().toordinal() * 7) % len(words)]
+
+
+def daily_word_text(lang: str) -> str:
+    dw = daily_word(lang)
+    if not dw:
+        return ""
+    t, w = dw
+    return f"\U0001f305 Kunlik so'z: <b>{esc(w[0])}</b> \u2014 {esc(w[1])}"
+
+
+async def vocab_menu(chat_id: int):
+    lang = lang_of(chat_id)
+    topics = VOCAB.get(lang, [])
+    if not topics:
+        await bot.send_message(chat_id, "Bu til uchun lug'at hali qo'shilmagan.", reply_markup=menu_kb())
+        return
+    due = len(vocab_due_ids(chat_id, lang, 200))
+    rows, row = [], []
+    for t in topics:
+        row.append(InlineKeyboardButton(text=t["title"][:28], callback_data=f"vt:{t['id']}"))
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    rows.append([InlineKeyboardButton(text=f"\U0001f501 Takrorlash ({due})", callback_data="vdue")])
+    await bot.send_message(
+        chat_id, "\U0001f4da <b>Lug'at</b>\nMavzuni tanlang, kartochkalar bo'yicha so'zlarni o'rganing.\n\n" + daily_word_text(lang),
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+    )
+
+
+def vocab_card_text(lang: str, wid: str, pos: int, n: int, reveal: bool) -> tuple:
+    topic, w = vocab_get(lang, wid)
+    text = f"\U0001f4da <b>{esc(topic['title'])}</b> \u00b7 {pos + 1}/{n}\n\n<b>{esc(w[0])}</b>"
+    if reveal:
+        text += f"\n\n\u27a1\ufe0f {esc(w[1])}"
+        kb = [[InlineKeyboardButton(text="\u2705 Bildim", callback_data="vk:1"), InlineKeyboardButton(text="\u274c Bilmadim", callback_data="vk:0")]]
+    else:
+        kb = [[InlineKeyboardButton(text="\U0001f441 Ko'rsatish", callback_data="vshow")]]
+    return text, InlineKeyboardMarkup(inline_keyboard=kb)
+
+
+@dp.callback_query(F.data.startswith("vt:"))
+async def vocab_topic(cb: types.CallbackQuery):
+    await cb.answer()
+    chat_id, lang = cb.message.chat.id, lang_of(cb.message.chat.id)
+    topic = next((t for t in VOCAB.get(lang, []) if t["id"] == cb.data[3:]), None)
+    if not topic:
+        return
+    ids = [f"{topic['id']}:{i}" for i in range(len(topic["words"]))]
+    random.shuffle(ids)
+    VOC[chat_id] = {"ids": ids, "i": 0, "lang": lang}
+    text, kb = vocab_card_text(lang, ids[0], 0, len(ids), False)
+    await bot.send_message(chat_id, text, reply_markup=kb)
+
+
+@dp.callback_query(F.data == "vdue")
+async def vocab_due(cb: types.CallbackQuery):
+    await cb.answer()
+    chat_id, lang = cb.message.chat.id, lang_of(cb.message.chat.id)
+    ids = vocab_due_ids(chat_id, lang)
+    if not ids:
+        await bot.send_message(chat_id, "\u2705 Hozircha takrorlash kerak so'z yo'q. Yangi mavzu tanlang!")
+        return
+    VOC[chat_id] = {"ids": ids, "i": 0, "lang": lang}
+    text, kb = vocab_card_text(lang, ids[0], 0, len(ids), False)
+    await bot.send_message(chat_id, text, reply_markup=kb)
+
+
+@dp.callback_query(F.data == "vshow")
+async def vocab_show(cb: types.CallbackQuery):
+    await cb.answer()
+    s = VOC.get(cb.message.chat.id)
+    if not s:
+        return
+    text, kb = vocab_card_text(s["lang"], s["ids"][s["i"]], s["i"], len(s["ids"]), True)
+    await cb.message.edit_text(text, reply_markup=kb)
+
+
+@dp.callback_query(F.data.startswith("vk:"))
+async def vocab_known(cb: types.CallbackQuery):
+    await cb.answer()
+    chat_id = cb.message.chat.id
+    s = VOC.get(chat_id)
+    if not s:
+        return
+    vocab_mark(chat_id, s["lang"], s["ids"][s["i"]], cb.data.endswith(":1"))
+    s["i"] += 1
+    if s["i"] >= len(s["ids"]):
+        VOC.pop(chat_id, None)
+        await cb.message.edit_text("\U0001f389 Kartochkalar tugadi! Natijalar saqlandi, qiyin so'zlar tez orada qaytadi.")
+        return
+    text, kb = vocab_card_text(s["lang"], s["ids"][s["i"]], s["i"], len(s["ids"]), False)
+    await cb.message.edit_text(text, reply_markup=kb)
+
+
+@dp.message(Command("vocab"))
+async def vocab_cmd(message: types.Message):
+    await vocab_menu(message.chat.id)
+
+
+@dp.message(Command("word"))
+async def word_cmd(message: types.Message):
+    await message.answer(daily_word_text(lang_of(message.chat.id)) or "Lug'at hali qo'shilmagan.")
+
+
+# ----------------------------------------------------------------- Do'stni taklif qilish
+REF_BONUS = int(os.environ.get("REF_BONUS", "5"))  # har ikkala tomonga qo'shimcha tahlillar
+REF_MAX = int(os.environ.get("REF_MAX", "20"))  # bitta odam eng ko'pi bilan nechta do'st taklif qila oladi
+
+
+async def handle_referral(message: types.Message, inviter_id: int):
+    uid = message.chat.id
+    if inviter_id == uid:
+        return
+    row = db.execute("SELECT ref_by, joined FROM users WHERE chat_id=?", (uid,)).fetchone()
+    if not row or row["ref_by"] is not None or time.time() - (row["joined"] or 0) > 600:
+        return  # faqat endigina qo'shilgan yangi foydalanuvchi hisoblanadi
+    if db.execute("SELECT 1 FROM results WHERE chat_id=? LIMIT 1", (uid,)).fetchone():
+        return
+    if not db.execute("SELECT 1 FROM users WHERE chat_id=?", (inviter_id,)).fetchone():
+        return
+    if db.execute("SELECT COUNT(*) AS n FROM users WHERE ref_by=?", (inviter_id,)).fetchone()["n"] >= REF_MAX:
+        return
+    db.execute("UPDATE users SET ref_by=?, bonus=bonus+? WHERE chat_id=?", (inviter_id, REF_BONUS, uid))
+    db.execute("UPDATE users SET bonus=bonus+? WHERE chat_id=?", (REF_BONUS, inviter_id))
+    db.commit()
+    await message.answer(f"\U0001f381 Do'stingiz taklifi bilan keldingiz: sizga <b>+{REF_BONUS}</b> bonus tahlil berildi!")
+    try:
+        await bot.send_message(inviter_id, f"\U0001f381 Taklifingiz bilan yangi foydalanuvchi qo'shildi: sizga <b>+{REF_BONUS}</b> bonus tahlil!")
+    except Exception as e:  # noqa: BLE001
+        log.warning("Taklif qilganga xabar bormadi: %s", e)
+
+
+def invite_text(uid: int) -> str:
+    n = db.execute("SELECT COUNT(*) AS n FROM users WHERE ref_by=?", (uid,)).fetchone()["n"]
+    link = f"https://t.me/{BOT_USERNAME}?start=ref_{uid}" if BOT_USERNAME else "(bot manzili aniqlanmadi)"
+    return (
+        "\U0001f381 <b>Do'stni taklif qiling</b>\n\n"
+        f"Havolangiz:\n{link}\n\n"
+        f"Do'stingiz shu havola orqali kirib, birinchi mashqini bajarsa, ikkalangizga <b>+{REF_BONUS}</b> bonus tahlil beriladi.\n"
+        f"Taklif qilganlaringiz: <b>{n}</b> / {REF_MAX} \u00b7 bonusingiz: <b>{bonus_of(uid)}</b>"
+    )
+
+
+@dp.message(Command("invite"))
+async def invite_cmd(message: types.Message):
+    await message.answer(invite_text(message.chat.id))
+
+
+# ----------------------------------------------------------------- Mezonlar dinamikasi va haftalik xulosa
+def up_arrow(d) -> str:
+    return "\u25b2" if d >= 0 else "\u25bc"
+
+
+def crit_avg(uid: int, since: int, until: int) -> dict:
+    sums: dict[str, list] = {}
+    for r in db.execute("SELECT crit FROM results WHERE chat_id=? AND ts>=? AND ts<? AND crit IS NOT NULL", (uid, since, until)):
+        try:
+            for k, v in json.loads(r["crit"]).items():
+                sums.setdefault(k, []).append(num(v))
+        except Exception:  # noqa: BLE001
+            continue
+    return {k: sum(v) / len(v) for k, v in sums.items() if v}
+
+
+CRIT_NAMES = {"fluency": "Fluency (ravonlik)", "vocabulary": "Vocabulary (lug'at)", "grammar": "Grammar (grammatika)",
+              "pronunciation": "Pronunciation (talaffuz)", "task": "Task (vazifa)", "coherence": "Coherence (izchillik)"}
+
+
+def crit_trend_text(uid: int) -> str:
+    now = int(time.time())
+    cur, prev = crit_avg(uid, now - 7 * 86400, now + 1), crit_avg(uid, now - 14 * 86400, now - 7 * 86400)
+    if not cur:
+        return ""
+    lines = ["", "<b>Mezonlar (oxirgi 7 kun)</b>"]
+    for k, v in cur.items():
+        arrow = ""
+        if k in prev:
+            d = v - prev[k]
+            arrow = f" {up_arrow(d)}{abs(d):.0f}"
+        lines.append(f"\u2022 {CRIT_NAMES.get(k, k)}: {v:.0f}/75{arrow}")
+    return "\n".join(lines)
+
+
+def week_summary(uid: int):
+    now = int(time.time())
+    w1 = db.execute("SELECT COUNT(*) AS n, AVG(pct) AS a, MAX(pct) AS m FROM results WHERE chat_id=? AND ts>=? AND kind != 'mock'", (uid, now - 7 * 86400)).fetchone()
+    if not w1["n"]:
+        return None
+    w0 = db.execute("SELECT COUNT(*) AS n, AVG(pct) AS a FROM results WHERE chat_id=? AND ts>=? AND ts<? AND kind != 'mock'", (uid, now - 14 * 86400, now - 7 * 86400)).fetchone()
+    streak, _ = db_streak(uid)
+    lines = ["\U0001f4ca <b>Haftalik xulosa</b>", "", f"Mashqlar: <b>{w1['n']}</b> \u00b7 o'rtacha: <b>{w1['a']:.0f}%</b> \u00b7 eng yaxshi: <b>{w1['m']:.0f}%</b>"]
+    if w0["n"]:
+        d = w1["a"] - w0["a"]
+        lines.append(f"Oldingi haftaga nisbatan: {up_arrow(d)} {abs(d):.0f}%")
+    crit = crit_avg(uid, now - 7 * 86400, now + 1)
+    if crit:
+        best, worst = max(crit, key=crit.get), min(crit, key=crit.get)
+        lines.append(f"\U0001f4aa Eng kuchli mezon: {CRIT_NAMES.get(best, best)} ({crit[best]:.0f})")
+        lines.append(f"\U0001f3af Rivojlantirish kerak: {CRIT_NAMES.get(worst, worst)} ({crit[worst]:.0f})")
+    if streak:
+        lines.append(f"\U0001f525 Streak: {streak} kun")
+    due = db.execute("SELECT COUNT(*) AS n FROM mistakes WHERE chat_id=? AND due<=?", (uid, now)).fetchone()["n"]
+    if due:
+        lines.append(f"\U0001f4d2 Takrorlash kerak xatolar: {due} (/mistakes)")
+    return "\n".join(lines)
+
+
+WEEKLY_HOUR = int(os.environ.get("WEEKLY_HOUR", "20"))  # yakshanba kuni xulosa yuboriladigan soat
+
+
+async def weekly_tick() -> int:
+    n = now_local()
+    if n.weekday() != 6 or n.hour != WEEKLY_HOUR:
+        return 0
+    key = f"{n.isocalendar()[0]}-{n.isocalendar()[1]}"
+    sent = 0
+    for r in db.execute("SELECT chat_id FROM users WHERE remind != 0 AND (week_sent IS NULL OR week_sent != ?)", (key,)).fetchall():
+        uid = r["chat_id"]
+        db.execute("UPDATE users SET week_sent=? WHERE chat_id=?", (key, uid))
+        db.commit()
+        text = week_summary(uid)
+        if not text:
+            continue
+        try:
+            await bot.send_message(uid, text)
+            sent += 1
+        except TelegramForbiddenError:
+            db.execute("UPDATE users SET remind=0 WHERE chat_id=?", (uid,))
+            db.commit()
+        except Exception as e:  # noqa: BLE001
+            log.warning("Haftalik xulosa yuborilmadi (%s): %s", uid, e)
+        await asyncio.sleep(0.05)
+    return sent
+
+
+# ----------------------------------------------------------------- O'qituvchi va guruhlar
+class Teach(StatesGroup):
+    group_name = State()
+    custom_task = State()
+
+
+TEACHER_CODE = os.environ.get("TEACHER_CODE", "")  # /teacher <kod> bilan o'zini o'qituvchi qilish (ixtiyoriy)
+ASSIGN_TYPES = [
+    ("p1", "\U0001f3a4 Speaking 1.1"), ("p12", "\U0001f5bc Speaking 1.2 (rasm)"), ("p2", "\U0001f3a4 Part 2"), ("p3", "\U0001f3a4 Part 3"),
+    ("w1", "\u2709\ufe0f Writing: xat"), ("w2", "\U0001f4e8 Writing: rasmiy xat"), ("w3", "\U0001f4dd Writing: esse"),
+    ("reading", "\U0001f4d6 Reading"), ("listening", "\U0001f3a7 Listening"),
+]
+ASSIGN_DAYS = 3
+
+
+def is_teacher(uid: int) -> bool:
+    if uid in ADMIN_IDS:
+        return True
+    row = db.execute("SELECT role FROM users WHERE chat_id=?", (uid,)).fetchone()
+    return bool(row and row["role"] == "teacher")
+
+
+def teacher_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="\u2795 Guruh ochish", callback_data="tg:new")],
+        [InlineKeyboardButton(text="\U0001f465 Guruhlarim", callback_data="tg:list")],
+    ])
+
+
+@dp.message(Command("teacher"))
+async def teacher_cmd(message: types.Message, command: CommandObject, state: FSMContext):
+    uid = message.chat.id
+    arg = (command.args or "").strip()
+    if not is_teacher(uid) and TEACHER_CODE and arg == TEACHER_CODE:
+        db.execute("UPDATE users SET role='teacher' WHERE chat_id=?", (uid,))
+        db.commit()
+    if not is_teacher(uid):
+        await message.answer("Bu bo'lim o'qituvchilar uchun. Ruxsat olish uchun admin bilan bog'laning yoki o'qituvchi kodini yuboring: /teacher KOD")
+        return
+    await reset(state, uid)
+    await message.answer("\U0001f468\u200d\U0001f3eb <b>O'qituvchi paneli</b>", reply_markup=teacher_kb())
+
+
+@dp.message(Command("addteacher"), F.from_user.id.in_(ADMIN_IDS))
+async def addteacher_cmd(message: types.Message, command: CommandObject):
+    try:
+        uid = int((command.args or "").strip())
+    except ValueError:
+        await message.answer("Foydalanish: /addteacher <i>foydalanuvchi_id</i>")
+        return
+    if not db.execute("SELECT 1 FROM users WHERE chat_id=?", (uid,)).fetchone():
+        await message.answer("Bu foydalanuvchi botdan foydalanmagan.")
+        return
+    db.execute("UPDATE users SET role='teacher' WHERE chat_id=?", (uid,))
+    db.commit()
+    await message.answer(f"\u2705 {uid} o'qituvchi qilindi.")
+    try:
+        await bot.send_message(uid, "\U0001f468\u200d\U0001f3eb Sizga o'qituvchi huquqi berildi. Boshlash: /teacher")
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def group_of(gid, owner=None):
+    row = db.execute("SELECT * FROM groups WHERE id=?", (gid,)).fetchone()
+    if row and (owner is None or row["owner"] == owner or owner in ADMIN_IDS):
+        return row
+    return None
+
+
+def group_members(gid: int) -> list:
+    return db.execute(
+        "SELECT u.chat_id, u.name FROM group_members m JOIN users u ON u.chat_id = m.chat_id WHERE m.group_id=? ORDER BY u.name",
+        (gid,),
+    ).fetchall()
+
+
+def group_link(code: str) -> str:
+    return f"https://t.me/{BOT_USERNAME}?start=g_{code}" if BOT_USERNAME else f"(kod: {code})"
+
+
+async def show_group(chat_id: int, gid: int):
+    g = group_of(gid, chat_id)
+    if not g:
+        await bot.send_message(chat_id, "Guruh topilmadi.")
+        return
+    n = len(group_members(gid))
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="\U0001f4ca Natijalar", callback_data=f"tg:rep:{gid}"),
+         InlineKeyboardButton(text="\U0001f4dd Vazifa berish", callback_data=f"tg:as:{gid}")],
+        [InlineKeyboardButton(text="\U0001f4e5 Hisobot (CSV)", callback_data=f"tg:csv:{gid}"),
+         InlineKeyboardButton(text="\u2b05\ufe0f Guruhlar", callback_data="tg:list")],
+    ])
+    await bot.send_message(
+        chat_id,
+        f"\U0001f465 <b>{esc(g['name'])}</b>\nA'zolar: <b>{n}</b>\n\nO'quvchilar uchun qo'shilish havolasi:\n{group_link(g['code'])}",
+        reply_markup=kb,
+    )
+
+
+@dp.callback_query(F.data == "tg:new")
+async def tg_new(cb: types.CallbackQuery, state: FSMContext):
+    await cb.answer()
+    if not is_teacher(cb.message.chat.id):
+        return
+    await state.set_state(Teach.group_name)
+    await cb.message.answer("Guruh nomini yozing (masalan: \u00abArab tili A1 \u2014 2026\u00bb):")
+
+
+@dp.message(Teach.group_name, F.text, ~F.text.startswith("/"))
+async def tg_name(message: types.Message, state: FSMContext):
+    uid = message.chat.id
+    name = message.text.strip()[:60]
+    code = secrets.token_urlsafe(5)
+    db.execute("INSERT INTO groups(name, owner, code, created) VALUES(?,?,?,?)", (name, uid, code, int(time.time())))
+    db.commit()
+    gid = db.execute("SELECT id FROM groups WHERE code=?", (code,)).fetchone()["id"]
+    await state.clear()
+    await message.answer("\u2705 Guruh ochildi!")
+    await show_group(uid, gid)
+
+
+@dp.callback_query(F.data == "tg:list")
+async def tg_list(cb: types.CallbackQuery):
+    await cb.answer()
+    uid = cb.message.chat.id
+    if not is_teacher(uid):
+        return
+    rows = db.execute("SELECT id, name FROM groups WHERE owner=? ORDER BY id DESC LIMIT 20", (uid,)).fetchall()
+    if not rows:
+        await cb.message.answer("Hali guruh yo'q.", reply_markup=teacher_kb())
+        return
+    kb = [[InlineKeyboardButton(text=f"{r['name']} ({len(group_members(r['id']))})", callback_data=f"tg:g:{r['id']}")] for r in rows]
+    kb.append([InlineKeyboardButton(text="\u2795 Guruh ochish", callback_data="tg:new")])
+    await cb.message.answer("\U0001f465 <b>Guruhlarim</b>", reply_markup=InlineKeyboardMarkup(inline_keyboard=kb))
+
+
+@dp.callback_query(F.data.startswith("tg:g:"))
+async def tg_open(cb: types.CallbackQuery):
+    await cb.answer()
+    await show_group(cb.message.chat.id, int(cb.data[5:]))
+
+
+def group_report(gid: int) -> str:
+    g = group_of(gid)
+    members = group_members(gid)
+    week = week_start_ts()
+    total_as = db.execute("SELECT COUNT(*) AS n FROM assignments WHERE group_id=?", (gid,)).fetchone()["n"]
+    lines = [f"\U0001f4ca <b>{esc(g['name'])}</b> \u2014 natijalar", f"Vazifalar: {total_as} \u00b7 A'zolar: {len(members)}", ""]
+    stats = []
+    for m in members:
+        uid = m["chat_id"]
+        wk = db.execute("SELECT COUNT(*) AS n, AVG(pct) AS a FROM results WHERE chat_id=? AND ts>=? AND kind != 'mock'", (uid, week)).fetchone()
+        done = db.execute(
+            "SELECT COUNT(DISTINCT r.assign_id) AS n FROM results r JOIN assignments a ON a.id = r.assign_id WHERE r.chat_id=? AND a.group_id=?",
+            (uid, gid),
+        ).fetchone()["n"]
+        stats.append((wk["a"] or -1, m["name"], wk["n"], wk["a"], done))
+    for _, name, n, a, done in sorted(stats, reverse=True)[:40]:
+        lines.append(f"\u2022 <b>{esc(name)}</b> \u2014 hafta: {n} ta" + (f", o'rtacha {a:.0f}%" if a is not None else "") + f" \u00b7 vazifa: {done}/{total_as}")
+    if not members:
+        lines.append("Hali a'zo yo'q. Havolani o'quvchilarga yuboring.")
+    return "\n".join(lines)
+
+
+@dp.callback_query(F.data.startswith("tg:rep:"))
+async def tg_report(cb: types.CallbackQuery):
+    await cb.answer()
+    gid = int(cb.data[7:])
+    if group_of(gid, cb.message.chat.id):
+        await send_long(cb.message.chat.id, group_report(gid))
+
+
+def group_csv(gid: int) -> bytes:
+    out = io.StringIO()
+    w = csv.writer(out)
+    w.writerow(["student", "student_id", "date", "kind", "part", "percent", "raw", "assignment", "criteria"])
+    rows = db.execute(
+        "SELECT u.name, r.chat_id, r.ts, r.kind, r.part, r.pct, r.raw, r.crit, a.title FROM results r "
+        "JOIN group_members m ON m.chat_id = r.chat_id AND m.group_id = ? JOIN users u ON u.chat_id = r.chat_id "
+        "LEFT JOIN assignments a ON a.id = r.assign_id ORDER BY r.ts DESC LIMIT 5000", (gid,),
+    ).fetchall()
+    for r in rows:
+        w.writerow([r["name"], r["chat_id"], datetime.fromtimestamp(r["ts"], TZ).strftime("%Y-%m-%d %H:%M"), r["kind"],
+                    r["part"] or "", round(r["pct"]), r["raw"] or "", r["title"] or "", r["crit"] or ""])
+    return ("\ufeff" + out.getvalue()).encode("utf-8")  # BOM: Excel arabcha/o'zbekcha harflarni to'g'ri ochadi
+
+
+@dp.callback_query(F.data.startswith("tg:csv:"))
+async def tg_csv(cb: types.CallbackQuery):
+    await cb.answer()
+    gid = int(cb.data[7:])
+    g = group_of(gid, cb.message.chat.id)
+    if g:
+        await bot.send_document(cb.message.chat.id, BufferedInputFile(group_csv(gid), filename=f"guruh_{gid}_natijalar.csv"),
+                                caption=f"\U0001f4e5 {esc(g['name'])} \u2014 natijalar (Excel'da ochiladi)")
+
+
+@dp.callback_query(F.data.startswith("tg:as:"))
+async def tg_assign(cb: types.CallbackQuery):
+    await cb.answer()
+    gid = int(cb.data[6:])
+    if not group_of(gid, cb.message.chat.id):
+        return
+    rows, row = [], []
+    for code, label in ASSIGN_TYPES:
+        row.append(InlineKeyboardButton(text=label, callback_data=f"tg:at:{gid}:{code}"))
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    await cb.message.answer("\U0001f4dd Qanday vazifa berasiz?", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+
+
+def make_assignment(gid: int, code: str, lang: str, custom=None):
+    """(sarlavha, payload) yoki None. custom: o'qituvchi yozgan savol matni."""
+    c = CONTENT.get(lang, {})
+    if code in ("p1", "p2", "p3"):
+        q = custom or (random.choice(c.get("speaking", {}).get(code, [])) if c.get("speaking", {}).get(code) else None)
+        return (f"Speaking {PART_NAMES[code]}: {q[:50]}", {"part": code, "qraw": q}) if q else None
+    if code == "p12":
+        pool = pictures_for(lang)
+        if not pool:
+            return None
+        pic = random.choice(pool)
+        return (f"Speaking {PART_NAMES['p12']}", {"part": "p12", "pic": pic["id"]})
+    if code in WR_INFO:
+        task = custom or (random.choice(c.get("writing", {}).get(code, [])) if c.get("writing", {}).get(code) else None)
+        return (f"Writing {WR_INFO[code][0]}: {task[:50]}", {"wtype": code, "task": task}) if task else None
+    if code in ("reading", "listening") and c.get(code):
+        idx = random.randrange(len(c[code]))
+        return (f"{code.capitalize()}: {c[code][idx]['title']}", {"kind": code, "idx": idx})
+    return None
+
+
+async def publish_assignment(chat_id: int, gid: int, code: str, lang: str, custom=None):
+    made = make_assignment(gid, code, lang, custom)
+    if not made:
+        await bot.send_message(chat_id, "Bu tur uchun savol topilmadi.")
+        return
+    title, payload = made
+    deadline = int(time.time()) + ASSIGN_DAYS * 86400
+    db.execute(
+        "INSERT INTO assignments(group_id, kind, part, lang, title, payload, deadline, created) VALUES(?,?,?,?,?,?,?,?)",
+        (gid, code, code, lang, title, json.dumps(payload, ensure_ascii=False), deadline, int(time.time())),
+    )
+    db.commit()
+    aid = db.execute("SELECT MAX(id) AS i FROM assignments WHERE group_id=?", (gid,)).fetchone()["i"]
+    g = group_of(gid)
+    members = group_members(gid)
+    until = datetime.fromtimestamp(deadline, TZ).strftime("%d.%m %H:%M")
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="\u25b6\ufe0f Bajarish", callback_data=f"st:do:{aid}")]])
+    sent = 0
+    for m in members:
+        try:
+            await bot.send_message(m["chat_id"], f"\U0001f4dd <b>Yangi vazifa</b> ({esc(g['name'])})\n{esc(title)}\n\u23f0 Muddat: {until}", reply_markup=kb)
+            sent += 1
+        except Exception as e:  # noqa: BLE001
+            log.warning("Vazifa yuborilmadi (%s): %s", m["chat_id"], e)
+        await asyncio.sleep(0.05)
+    await bot.send_message(chat_id, f"\u2705 Vazifa berildi: {esc(title)}\nYuborildi: {sent}/{len(members)}")
+
+
+@dp.callback_query(F.data.startswith("tg:at:"))
+async def tg_assign_type(cb: types.CallbackQuery, state: FSMContext):
+    await cb.answer()
+    chat_id = cb.message.chat.id
+    _, _, gid, code = cb.data.split(":")
+    gid = int(gid)
+    if not group_of(gid, chat_id):
+        return
+    if code in ("p1", "p2", "p3") or code in WR_INFO:
+        kb = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="\U0001f3b2 Tasodifiy savol", callback_data=f"tg:am:{gid}:{code}:r"),
+            InlineKeyboardButton(text="\u270d\ufe0f O'zim yozaman", callback_data=f"tg:am:{gid}:{code}:c"),
+        ]])
+        await cb.message.answer("Savolni qanday tanlaymiz?", reply_markup=kb)
+        return
+    await publish_assignment(chat_id, gid, code, lang_of(chat_id))
+
+
+@dp.callback_query(F.data.startswith("tg:am:"))
+async def tg_assign_mode(cb: types.CallbackQuery, state: FSMContext):
+    await cb.answer()
+    chat_id = cb.message.chat.id
+    _, _, gid, code, mode = cb.data.split(":")
+    gid = int(gid)
+    if not group_of(gid, chat_id):
+        return
+    if mode == "r":
+        await publish_assignment(chat_id, gid, code, lang_of(chat_id))
+        return
+    await state.set_state(Teach.custom_task)
+    await state.update_data(gid=gid, code=code)
+    await cb.message.answer(f"Savol matnini yuboring ({LANGS[lang_of(chat_id)]['exam']} tilida):")
+
+
+@dp.message(Teach.custom_task, F.text, ~F.text.startswith("/"))
+async def tg_custom(message: types.Message, state: FSMContext):
+    d = await state.get_data()
+    await state.clear()
+    await publish_assignment(message.chat.id, d["gid"], d["code"], lang_of(message.chat.id), custom=message.text.strip()[:500])
+
+
+async def join_group(message: types.Message, code: str):
+    g = db.execute("SELECT * FROM groups WHERE code=?", (code,)).fetchone()
+    if not g:
+        await message.answer("\u26a0\ufe0f Guruh havolasi eskirgan yoki noto'g'ri.")
+        return
+    uid = message.chat.id
+    new = not db.execute("SELECT 1 FROM group_members WHERE group_id=? AND chat_id=?", (g["id"], uid)).fetchone()
+    db.execute("INSERT OR IGNORE INTO group_members(group_id, chat_id, joined) VALUES(?,?,?)", (g["id"], uid, int(time.time())))
+    db.commit()
+    await message.answer(f"\u2705 Siz \u00ab{esc(g['name'])}\u00bb guruhiga qo'shildingiz. Vazifalar: /tasks", reply_markup=menu_kb())
+    if new and g["owner"] != uid:
+        who = db.execute("SELECT name FROM users WHERE chat_id=?", (uid,)).fetchone()
+        try:
+            await bot.send_message(g["owner"], f"\U0001f464 <b>{esc(who['name'] if who else uid)}</b> \u00ab{esc(g['name'])}\u00bb guruhiga qo'shildi.")
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def pending_assignments(uid: int) -> list:
+    return db.execute(
+        "SELECT a.id, a.title, a.deadline, g.name AS gname FROM assignments a JOIN group_members m ON m.group_id = a.group_id AND m.chat_id = ? "
+        "JOIN groups g ON g.id = a.group_id WHERE NOT EXISTS (SELECT 1 FROM results r WHERE r.assign_id = a.id AND r.chat_id = ?) "
+        "ORDER BY a.deadline LIMIT 10", (uid, uid),
+    ).fetchall()
+
+
+async def tasks_list(chat_id: int):
+    rows = pending_assignments(chat_id)
+    if not rows:
+        in_group = db.execute("SELECT 1 FROM group_members WHERE chat_id=? LIMIT 1", (chat_id,)).fetchone()
+        await bot.send_message(chat_id, "\U0001f389 Hozircha bajarilmagan vazifa yo'q." if in_group else
+                               "Siz hali guruhga qo'shilmagansiz. O'qituvchingiz bergan havola orqali qo'shiling.")
+        return
+    lines = ["\U0001f4cb <b>Vazifalarim</b>"]
+    kb = []
+    for r in rows:
+        until = datetime.fromtimestamp(r["deadline"], TZ).strftime("%d.%m %H:%M")
+        late = " \u26a0\ufe0f muddati o'tgan" if r["deadline"] < time.time() else ""
+        lines.append(f"\u2022 {esc(r['title'])} ({esc(r['gname'])}) \u2014 {until}{late}")
+        kb.append([InlineKeyboardButton(text=r["title"][:55], callback_data=f"st:do:{r['id']}")])
+    await bot.send_message(chat_id, "\n".join(lines), reply_markup=InlineKeyboardMarkup(inline_keyboard=kb))
+
+
+@dp.message(Command("tasks"))
+async def tasks_cmd(message: types.Message):
+    await tasks_list(message.chat.id)
+
+
+@dp.callback_query(F.data.startswith("st:do:"))
+async def task_do(cb: types.CallbackQuery, state: FSMContext):
+    await cb.answer()
+    chat_id = cb.message.chat.id
+    a = db.execute("SELECT a.* FROM assignments a JOIN group_members m ON m.group_id = a.group_id AND m.chat_id = ? WHERE a.id=?",
+                   (chat_id, int(cb.data[6:]))).fetchone()
+    if not a:
+        await cb.message.answer("Bu vazifa topilmadi yoki sizga tegishli emas.")
+        return
+    if chat_id in MOCKS:
+        await cb.message.answer("\U0001f3c1 Mock imtihon davom etmoqda. To'xtatish uchun /cancel yozing.")
+        return
+    await reset(state, chat_id)
+    pl = json.loads(a["payload"])
+    if "part" in pl:
+        await ask_question(chat_id, state, pl["part"], [], reuse={**pl, "lang": a["lang"], "assign": a["id"]})
+    elif "wtype" in pl:
+        await start_writing(chat_id, state, pl["wtype"], reuse={**pl, "lang": a["lang"], "assign": a["id"]})
+    else:
+        await start_quiz(chat_id, state, pl["kind"], pl["idx"], lang=a["lang"], assign=a["id"])
+
+
+
 # ======================= VEB-SAYT (brauzerda ishlash) =======================
 INDEX_FILE = Path(__file__).parent / "index.html"
 TTS_DIR = Path(DB_PATH).parent / "tts"
@@ -2004,6 +3227,68 @@ def me_data(uid: int) -> dict:
         "anon": bool(row and row["anon"]), "remind": bool(row is None or row["remind"] is None or row["remind"]),
         "bot": BOT_USERNAME,
     }
+
+
+# ======================= ILOVA (PWA): manifest, xizmat fayli, ikonkalar =======================
+SW_JS = """const C='cefr-v1';
+self.addEventListener('install',e=>{e.waitUntil(caches.open(C).then(c=>c.addAll(['/'])).then(()=>self.skipWaiting()))});
+self.addEventListener('activate',e=>{e.waitUntil(caches.keys().then(ks=>Promise.all(ks.filter(k=>k!==C).map(k=>caches.delete(k)))).then(()=>self.clients.claim()))});
+self.addEventListener('fetch',e=>{
+  const u=new URL(e.request.url);
+  if(e.request.method!=='GET'||u.origin!==location.origin||u.pathname.startsWith('/api/'))return;
+  const cacheable=u.pathname==='/'||u.pathname.startsWith('/icon')||u.pathname.startsWith('/manifest');
+  if(!cacheable)return;
+  e.respondWith(fetch(e.request).then(r=>{caches.open(C).then(c=>c.put(e.request,r.clone()));return r}).catch(()=>caches.match(e.request)));
+});
+"""
+MANIFEST = {
+    "name": "CEFR Mock \u2014 imtihonga tayyorgarlik",
+    "short_name": "CEFR Mock",
+    "start_url": "/",
+    "scope": "/",
+    "display": "standalone",
+    "orientation": "portrait",
+    "background_color": "#F6F7F4",
+    "theme_color": "#0E7C66",
+    "lang": "uz",
+    "icons": [
+        {"src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any"},
+        {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any"},
+        {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable"},
+    ],
+}
+_ICONS: dict[int, bytes] = {}
+
+
+def app_icon(size: int) -> bytes:
+    """Ilova ikonkasi: yashil fon, CEFR yozuvi (o'rnatilgan shrift, kutubxona kerak emas)."""
+    if size not in _ICONS:
+        c = _Canvas(size, size, (14, 124, 102))
+        sc = max(1, size // 40)
+        w = 4 * 6 * sc
+        c.text((size - w) // 2 + sc, size // 2 - 7 * sc, "CEFR", sc, (246, 247, 244))
+        c.text((size - 4 * 6 * max(1, sc // 2)) // 2, size // 2 + 2 * sc, "MOCK", max(1, sc // 2), (246, 247, 244))
+        _ICONS[size] = c.png()
+    return _ICONS[size]
+
+
+@api
+async def h_sw(request):
+    return web.Response(text=SW_JS, content_type="application/javascript", charset="utf-8",
+                        headers={"Cache-Control": "no-cache"})
+
+
+@api
+async def h_manifest(request):
+    return web.Response(text=json.dumps(MANIFEST, ensure_ascii=False), content_type="application/manifest+json",
+                        charset="utf-8")
+
+
+@api
+async def h_icon(request):
+    size = 512 if request.path.endswith("512.png") else 192
+    return web.Response(body=app_icon(size), content_type="image/png")
+
 
 
 async def h_index(request):
@@ -2279,6 +3564,8 @@ def web_app() -> web.Application:
     app = web.Application(client_max_size=12 * 1024 * 1024)
     app.add_routes([
         web.get("/", h_index), web.get("/health", h_health),
+        web.get("/sw.js", h_sw), web.get("/manifest.webmanifest", h_manifest),
+        web.get("/icon-192.png", h_icon), web.get("/icon-512.png", h_icon),
         web.post("/api/login/start", h_login_start), web.get("/api/login/check", h_login_check),
         web.get("/api/me", h_me), web.post("/api/lang", h_lang), web.post("/api/toggle", h_toggle),
         web.get("/api/content", h_content), web.get("/api/tts", h_tts), web.get("/api/picture", h_picture),
@@ -2316,11 +3603,21 @@ async def main():
             BotCommand(command="limit", description="Bugungi AI tahlil limiti"),
             BotCommand(command="reminder", description="Kunlik eslatmani yoqish/o'chirish"),
             BotCommand(command="anon", description="Reytingda ismni yashirish"),
+            BotCommand(command="mistakes", description="Xatolarim (daftar va mashq)"),
+            BotCommand(command="vocab", description="Lug'at kartochkalari"),
+            BotCommand(command="tasks", description="Guruh vazifalarim"),
+            BotCommand(command="invite", description="Do'stni taklif qilish (bonus)"),
             BotCommand(command="site", description="Veb-sayt"),
             BotCommand(command="cancel", description="Imtihonni to'xtatish"),
         ])
     except Exception as e:  # noqa: BLE001
         log.warning("Buyruqlar menyusini o'rnatib bo'lmadi: %s", e)
+    global BOT_USERNAME
+    if not BOT_USERNAME:
+        try:
+            BOT_USERNAME = (await bot.get_me()).username or ""
+        except Exception as e:  # noqa: BLE001
+            log.warning("Bot username aniqlanmadi: %s", e)
     background = asyncio.create_task(reminder_loop())  # noqa: F841
     try:
         await start_web()
