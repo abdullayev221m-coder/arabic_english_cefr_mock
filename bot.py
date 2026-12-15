@@ -17,7 +17,7 @@ import time
 import zlib
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from urllib.parse import parse_qsl
+from urllib.parse import parse_qsl, quote
 
 from aiogram import BaseMiddleware, Bot, Dispatcher, F, types
 from aiohttp import web
@@ -235,6 +235,7 @@ their own ideas and a similar length.
 
 
 class Exam(StatesGroup):
+    chat = State()
     waiting_voice = State()
     waiting_text = State()
     quiz = State()
@@ -665,11 +666,13 @@ BTN_VOCAB = "\U0001f4da Lug'at"
 BTN_TASKS = "\U0001f4cb Vazifalarim"
 BTN_INVITE = "\U0001f381 Do'st taklif qilish"
 BTN_SITE = "\U0001f310 Sayt (Mini App)"
+BTN_CHAT = "\U0001f4ac AI suhbatdosh"
+BTN_DUEL = "\u2694\ufe0f Duel"
 SP_BUTTONS = {"\U0001f3a4 Speaking 1.1": "p1", "\U0001f5bc Speaking 1.2 (rasm)": "p12", "\U0001f3a4 Part 2": "p2", "\U0001f3a4 Part 3": "p3"}
 WR_BUTTONS = {v[0]: k for k, v in WR_INFO.items()}
 MENU_TEXTS = {
     BTN_SPEAK, BTN_WRITE, BTN_READ, BTN_LISTEN, BTN_FULL, BTN_STATS, BTN_TOP,
-    BTN_REMIND, BTN_LANG, BTN_BACK, BTN_SPMOCK, BTN_MIST, BTN_VOCAB, BTN_TASKS, BTN_INVITE,
+    BTN_REMIND, BTN_LANG, BTN_BACK, BTN_SPMOCK, BTN_MIST, BTN_VOCAB, BTN_TASKS, BTN_INVITE, BTN_CHAT, BTN_DUEL,
     *SP_BUTTONS, *WR_BUTTONS,
 }
 
@@ -693,6 +696,7 @@ def menu_kb() -> ReplyKeyboardMarkup:
         [BTN_SPEAK, BTN_WRITE],
         [BTN_READ, BTN_LISTEN],
         [BTN_FULL],
+        [BTN_CHAT, BTN_DUEL],
         [BTN_MIST, BTN_VOCAB],
         [BTN_TASKS, BTN_STATS],
         [BTN_TOP, BTN_INVITE],
@@ -988,6 +992,9 @@ async def start(message: types.Message, state: FSMContext, command: CommandObjec
             await message.answer("\u26a0\ufe0f Kirish havolasi eskirgan. Saytda \u00abTelegram orqali kirish\u00bb ni qaytadan bosing.")
         return
     await reset(state, message.chat.id)
+    if args.startswith("duel_"):  # do'stning duel havolasi
+        await duel_join(message, state, args[5:])
+        return
     if args.startswith("g_"):  # o'qituvchi guruhiga qo'shilish havolasi
         await join_group(message, args[2:])
         return
@@ -1391,6 +1398,10 @@ async def menu_text(message: types.Message, state: FSMContext):
         await tasks_list(chat_id)
     elif t == BTN_INVITE:
         await message.answer(invite_text(chat_id))
+    elif t == BTN_CHAT:
+        await chat_start(chat_id, state)
+    elif t == BTN_DUEL:
+        await message.answer("\u2694\ufe0f Duel uchun savol turini tanlang. Avval o'zingiz javob berasiz, keyin do'stingizga havola yuborasiz.", reply_markup=duel_kb())
     elif t == BTN_BACK:
         await reset(state, chat_id)
         await message.answer("Bo'limni tanlang:", reply_markup=menu_kb())
@@ -1468,7 +1479,7 @@ async def ask_question(chat_id: int, state: FSMContext, part: str, queue: list[s
     reuse = reuse or {}
     lang = reuse.get("lang") or lang_of(chat_id)
     prev = (await state.get_data()).get("results", [])
-    extra = dict(assign=reuse.get("assign"), prev_score=reuse.get("prev_score"))
+    extra = dict(assign=reuse.get("assign"), prev_score=reuse.get("prev_score"), duel=reuse.get("duel"))
 
     pool = pictures_for(lang)
     if part == "p12" and (pool or reuse.get("pic")):
@@ -1591,6 +1602,7 @@ async def got_voice(message: types.Message, state: FSMContext):
         log.warning("Natijani saqlab bo'lmadi: %s", e)
     await compare_line(chat_id, data.get("prev_score"), score)
     await notify_assignment_done(chat_id, data.get("assign"), sp_pct)
+    await duel_after_answer(chat_id, data, sp_pct)
     retry_tok = remember(RETRY, {"kind": "speaking", "part": part, "qraw": data.get("qraw"), "pic": data.get("pic"),
                                  "lang": lang, "score": score, "assign": data.get("assign")})
 
@@ -3130,6 +3142,209 @@ async def task_do(cb: types.CallbackQuery, state: FSMContext):
         await start_writing(chat_id, state, pl["wtype"], reuse={**pl, "lang": a["lang"], "assign": a["id"]})
     else:
         await start_quiz(chat_id, state, pl["kind"], pl["idx"], lang=a["lang"], assign=a["id"])
+
+
+
+# ======================= AI SUHBATDOSH va DUEL =======================
+db.executescript("""
+CREATE TABLE IF NOT EXISTS duels(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, owner INTEGER, opp INTEGER, part TEXT, lang TEXT, qraw TEXT,
+    owner_pct REAL, opp_pct REAL, created INTEGER
+);
+""")
+db.commit()
+CHAT_HIST: dict[int, list] = {}
+CHAT_GREET = {"en": "Hi! Let's talk. How was your day? \U0001f642", "ar": "\u0623\u0647\u0644\u064b\u0627! \u0644\u0646\u062a\u062d\u062f\u062b. \u0643\u064a\u0641 \u0643\u0627\u0646 \u064a\u0648\u0645\u0643\u061f"}
+SYSTEM_CHAT = """You are a friendly {language} conversation partner helping a student prepare for the CEFR speaking exam (A2-B2).
+Reply ONLY in {language}, in 2-3 short sentences, then ask ONE follow-up question to keep the conversation going.
+If the student's message has one clear grammar or word mistake, add ONE short correction at the end on a new line
+starting with the pencil symbol, written in Uzbek (Latin script): show the wrong form and the correct form.
+If the student writes in Uzbek or the message is unclear, politely ask them to answer in {language}."""
+
+
+async def _gemini_text(system: str, contents: list) -> str:
+    errors: list[str] = []
+    cfg = gtypes.GenerateContentConfig(system_instruction=system)
+    async with GEMINI_SEM:
+        for model in GEMINI_MODELS:
+            try:
+                resp = await gemini.aio.models.generate_content(model=model, contents=contents, config=cfg)
+                txt = (resp.text or "").strip()
+                if txt:
+                    return txt
+                errors.append(f"{model}: bo'sh javob")
+            except Exception as e:  # noqa: BLE001
+                log.warning("Suhbat xatosi (%s): %s", model, e)
+                errors.append(f"{model}: {str(e)[:200]}")
+    raise RuntimeError("\n".join(errors) or "Gemini javob bermadi")
+
+
+async def chat_reply(chat_id: int, lang: str, text=None, audio=None, mime="audio/ogg") -> str:
+    hist = CHAT_HIST.setdefault(chat_id, [])
+    convo = "\n".join(("Student: " if r == "u" else "Partner: ") + t for r, t in hist[-12:])
+    head = f"Conversation so far:\n{convo}\n\n" if convo else ""
+    msg = f"Student says: {text}" if text else "The student sent a voice message. Listen to it and respond to what they said."
+    contents = [head + msg + "\nReply now."]
+    if audio:
+        contents.append(gtypes.Part.from_bytes(data=audio, mime_type=mime))
+    reply = await _gemini_text(SYSTEM_CHAT.replace("{language}", LANGS[lang]["exam"]), contents)
+    hist += [("u", text or "[voice message]"), ("p", reply)]
+    del hist[:-24]
+    return reply
+
+
+async def chat_start(chat_id: int, state: FSMContext):
+    await reset(state, chat_id)
+    lang = lang_of(chat_id)
+    CHAT_HIST[chat_id] = []
+    await state.set_state(Exam.chat)
+    await state.update_data(lang=lang)
+    await bot.send_message(
+        chat_id,
+        f"\U0001f4ac <b>AI suhbatdosh</b> ({LANGS[lang]['label']})\n\n{esc(CHAT_GREET[lang])}\n\n"
+        "Matn yoki ovozli xabar yuboring. Chiqish: menyudagi boshqa tugma yoki /cancel.",
+    )
+
+
+async def _chat_turn(message: types.Message, state: FSMContext, text=None, file_obj=None):
+    chat_id = message.chat.id
+    lang = (await state.get_data()).get("lang") or lang_of(chat_id)
+    left = usage_left(chat_id)
+    if left is not None and left <= 0:
+        await message.answer(limit_text())
+        return
+    note = await message.answer("\U0001f4ad ...")
+    try:
+        audio, mime = None, "audio/ogg"
+        if file_obj is not None:
+            buf = io.BytesIO()
+            await bot.download(file_obj, destination=buf)
+            audio = buf.getvalue()
+            mime = getattr(file_obj, "mime_type", None) or "audio/ogg"
+        reply = await chat_reply(chat_id, lang, text=text, audio=audio, mime=mime)
+    except Exception as e:  # noqa: BLE001
+        await note.edit_text(eval_error_text(e))
+        return
+    usage_add(chat_id)
+    await note.delete()
+    await send_long(chat_id, esc(reply))
+
+
+@dp.message(Exam.chat, F.voice | F.audio)
+async def chat_voice(message: types.Message, state: FSMContext):
+    await _chat_turn(message, state, file_obj=message.voice or message.audio)
+
+
+@dp.message(Exam.chat, F.text, ~F.text.startswith("/"))
+async def chat_text(message: types.Message, state: FSMContext):
+    await _chat_turn(message, state, text=message.text.strip()[:500])
+
+
+# ----------------------------------------------------------------- Duel
+def duel_link(did: int) -> str:
+    return f"https://t.me/{BOT_USERNAME}?start=duel_{did}"
+
+
+def duel_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="\U0001f3a4 Part 1.1", callback_data="duel:p1")],
+        [InlineKeyboardButton(text="\U0001f3a4 Part 2", callback_data="duel:p2")],
+    ])
+
+
+def _who(uid: int) -> str:
+    row = db.execute("SELECT name FROM users WHERE chat_id=?", (uid,)).fetchone()
+    return esc(row["name"] if row and row["name"] else "Do'st")
+
+
+async def duel_start(chat_id: int, state: FSMContext, part: str):
+    lang = lang_of(chat_id)
+    qs = CONTENT.get(lang, {}).get("speaking", {}).get(part) or []
+    if not qs:
+        await bot.send_message(chat_id, "Bu til uchun savol topilmadi.", reply_markup=menu_kb())
+        return
+    q = random.choice(qs)
+    db.execute("INSERT INTO duels(owner, part, lang, qraw, created) VALUES(?,?,?,?,?)",
+               (chat_id, part, lang, q, int(time.time())))
+    db.commit()
+    did = db.execute("SELECT MAX(id) AS i FROM duels WHERE owner=?", (chat_id,)).fetchone()["i"]
+    await reset(state, chat_id)
+    await bot.send_message(chat_id, "\u2694\ufe0f <b>Duel boshlandi!</b> Avval siz javob bering. Natijangizdan keyin do'stingizga havola chiqadi.")
+    await ask_question(chat_id, state, part, [], reuse={"qraw": q, "part": part, "lang": lang, "duel": did})
+
+
+@dp.callback_query(F.data.startswith("duel:"))
+async def duel_pick(cb: types.CallbackQuery, state: FSMContext):
+    await cb.answer()
+    await duel_start(cb.message.chat.id, state, cb.data.split(":")[1])
+
+
+async def duel_join(message: types.Message, state: FSMContext, arg: str):
+    uid = message.chat.id
+    try:
+        did = int(arg)
+    except ValueError:
+        await message.answer("\u26a0\ufe0f Duel havolasi noto'g'ri.")
+        return
+    row = db.execute("SELECT * FROM duels WHERE id=?", (did,)).fetchone()
+    if not row:
+        await message.answer("\u26a0\ufe0f Duel topilmadi yoki eskirgan.")
+        return
+    if uid == row["owner"]:
+        await message.answer("Bu sizning duelingiz. Havolani do'stingizga yuboring \U0001f642")
+        return
+    if row["owner_pct"] is None:
+        await message.answer("Duel egasi hali javob bermagan. Biroz kutib, qayta bosing.")
+        return
+    if row["opp"] is not None and row["opp"] != uid:
+        await message.answer("Bu duel allaqachon band.")
+        return
+    if row["opp_pct"] is not None:
+        await message.answer("Siz bu duelni tugatgansiz.")
+        return
+    db.execute("UPDATE duels SET opp=? WHERE id=?", (uid, did))
+    db.commit()
+    await reset(state, uid)
+    await bot.send_message(uid, f"\u2694\ufe0f <b>{_who(row['owner'])}</b> sizni duelga chaqirdi! Bir xil savol, natijalarni solishtiramiz.")
+    await ask_question(uid, state, row["part"], [], reuse={"qraw": row["qraw"], "part": row["part"],
+                                                           "lang": row["lang"], "duel": did})
+
+
+async def duel_after_answer(chat_id: int, data: dict, pct: float):
+    did = data.get("duel")
+    if not did:
+        return
+    row = db.execute("SELECT * FROM duels WHERE id=?", (did,)).fetchone()
+    if not row:
+        return
+    if chat_id == row["owner"] and row["owner_pct"] is None:
+        db.execute("UPDATE duels SET owner_pct=? WHERE id=?", (pct, did))
+        db.commit()
+        link = duel_link(did)
+        share_text = quote(f"Mening natijam: {round(pct)}%. Sen ham urinib ko'r!", safe="")
+        share = "https://t.me/share/url?url=" + quote(link, safe="") + "&text=" + share_text
+        kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="\U0001f4e4 Do'stga yuborish", url=share)]])
+        await bot.send_message(
+            chat_id,
+            f"\u2694\ufe0f Natijangiz: <b>{round(pct)}%</b>\nDo'stingizga shu havolani yuboring, u sizning natijangizni urib ko'rsin:\n{link}",
+            reply_markup=kb,
+        )
+        return
+    if chat_id == row["opp"] and row["opp_pct"] is None and row["owner_pct"] is not None:
+        db.execute("UPDATE duels SET opp_pct=? WHERE id=?", (pct, did))
+        db.commit()
+        mine, theirs = round(pct), round(row["owner_pct"])
+        if mine > theirs:
+            res_me, res_ow = "\U0001f3c6 Siz yutdingiz!", "\U0001f605 Bu safar sizdan oshdi."
+        elif mine < theirs:
+            res_me, res_ow = "\U0001f605 Bu safar ozgina kam bo'ldi.", "\U0001f3c6 Siz yutdingiz!"
+        else:
+            res_me = res_ow = "\U0001f91d Durang!"
+        await bot.send_message(chat_id, f"\u2694\ufe0f <b>Duel yakuni</b>\nSiz: {mine}% \u00b7 Duel egasi: {theirs}%\n{res_me}")
+        try:
+            await bot.send_message(row["owner"], f"\u2694\ufe0f <b>Duel yakuni</b>\n{_who(chat_id)}: {mine}% \u00b7 Siz: {theirs}%\n{res_ow}")
+        except Exception as e:  # noqa: BLE001
+            log.warning("Duel egasiga xabar bormadi: %s", e)
 
 
 
